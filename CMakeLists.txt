@@ -21,8 +21,14 @@ if(ENABLE_FRONTEND_API)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE OBS::obs-frontend-api)
 endif()
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Network)
+# Qt's WrapOpenGL still links the AGL framework, which recent macOS SDKs no longer ship
+if(APPLE AND TARGET WrapOpenGL::WrapOpenGL)
+  get_target_property(_gl_libs WrapOpenGL::WrapOpenGL INTERFACE_LINK_LIBRARIES)
+  list(FILTER _gl_libs EXCLUDE REGEX "AGL")
+  set_target_properties(WrapOpenGL::WrapOpenGL PROPERTIES INTERFACE_LINK_LIBRARIES "${_gl_libs}")
+endif()
+target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE Qt6::Core Qt6::Gui Qt6::Network)
 target_compile_options(
   ${CMAKE_PROJECT_NAME}
   PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header -Wno-comma>
