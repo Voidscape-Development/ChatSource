@@ -1,0 +1,534 @@
+#include "chat-worker.hpp"
+
+#include <QBuffer>
+#include <QDateTime>
+#include <QImageReader>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QPainter>
+#include <QPainterPath>
+#include <QRandomGenerator>
+#include <QSslSocket>
+#include <QTimer>
+
+static const char *DEFAULT_COLORS[] = {"#FF0000", "#0000FF", "#008000", "#B22222", "#FF7F50",
+				       "#9ACD32", "#FF4500", "#2E8B57", "#DAA520", "#D2691E",
+				       "#5F9EA0", "#1E90FF", "#FF69B4", "#8A2BE2", "#00FF7F"};
+
+static qint64 now()
+{
+	return QDateTime::currentMSecsSinceEpoch();
+}
+
+const QImage &ChatImage::frame(qint64 ms, int h)
+{
+	if (scaledH != h) {
+		scaled.clear();
+		for (auto &f : frames)
+			scaled << f.scaledToHeight(h, Qt::SmoothTransformation);
+		scaledH = h;
+	}
+	qint64 t = total > 0 ? ms % total : 0;
+	for (int i = 0; i < delays.size() - 1; i++)
+		if ((t -= delays[i]) < 0)
+			return scaled[i];
+	return scaled.last();
+}
+
+/* ---------------------------------------------------------------- IRC ---- */
+
+struct IrcMessage {
+	QHash<QString, QString> tags;
+	QString prefix, cmd, trailing;
+	QStringList params;
+};
+
+static QString unescapeTag(const QString &v)
+{
+	QString o;
+	for (qsizetype i = 0; i < v.size(); i++) {
+		if (v[i] != '\\' || i + 1 == v.size()) {
+			o += v[i];
+			continue;
+		}
+		QChar c = v[++i];
+		if (c != 'r')
+			o += c == ':' ? QChar(';') : c == 's' ? QChar(' ') : c == 'n' ? QChar('\n') : c;
+	}
+	return o;
+}
+
+static IrcMessage parseIrc(QString line)
+{
+	IrcMessage m;
+	if (line.startsWith('@')) {
+		qsizetype sp = line.indexOf(' ');
+		for (const QString &kv : line.mid(1, sp - 1).split(';')) {
+			qsizetype eq = kv.indexOf('=');
+			m.tags[kv.left(eq)] = eq < 0 ? QString() : unescapeTag(kv.mid(eq + 1));
+		}
+		line = line.mid(sp + 1);
+	}
+	if (line.startsWith(':')) {
+		qsizetype sp = line.indexOf(' ');
+		m.prefix = line.mid(1, sp - 1);
+		line = line.mid(sp + 1);
+	}
+	qsizetype t = line.indexOf(" :");
+	if (t >= 0) {
+		m.trailing = line.mid(t + 2);
+		line = line.left(t);
+	}
+	m.params = line.split(' ', Qt::SkipEmptyParts);
+	if (!m.params.isEmpty())
+		m.cmd = m.params.takeFirst();
+	return m;
+}
+
+void ChatWorker::init()
+{
+	net = new QNetworkAccessManager(this);
+	sock = new QSslSocket(this);
+	auto retry = [this] {
+		QTimer::singleShot(5000, this, [this] {
+			if (sock->state() == QAbstractSocket::UnconnectedState)
+				openSocket();
+		});
+	};
+	connect(sock, &QAbstractSocket::disconnected, this, retry);
+	connect(sock, &QAbstractSocket::errorOccurred, this, retry);
+	connect(sock, &QAbstractSocket::connected, this, [this] {
+		sock->write(QString("CAP REQ :twitch.tv/tags twitch.tv/commands\r\nPASS SCHMOOPIIE\r\n"
+				    "NICK justinfan%1\r\nJOIN #%2\r\n")
+				    .arg(QRandomGenerator::global()->bounded(10000, 99999))
+				    .arg(cfg.channel)
+				    .toUtf8());
+	});
+	connect(sock, &QIODevice::readyRead, this, [this] {
+		buf += sock->readAll();
+		for (qsizetype i; (i = buf.indexOf("\r\n")) >= 0; buf.remove(0, i + 2))
+			handle(QString::fromUtf8(buf.left(i)));
+	});
+
+	auto *tick = new QTimer(this);
+	connect(tick, &QTimer::timeout, this, &ChatWorker::compose);
+	tick->start(33);
+
+	// Global badges and emotes
+	getJson("https://api.ivr.fi/v2/twitch/badges/global", [this](const QJsonDocument &d) {
+		for (const QJsonValue s : d.array())
+			for (const QJsonValue v : s["versions"].toArray())
+				globalBadges[s["set_id"].toString() + '/' + v["id"].toString()] =
+					v["image_url_2x"].toString();
+	});
+	getJson("https://api.betterttv.net/3/cached/emotes/global", [this](const QJsonDocument &d) {
+		for (const QJsonValue e : d.array())
+			globalEmotes[e["code"].toString()] = {
+				"https://cdn.betterttv.net/emote/" + e["id"].toString() + "/2x.webp", false, 0};
+	});
+	getJson("https://api.frankerfacez.com/v1/set/global", [this](const QJsonDocument &d) {
+		for (const QJsonValue id : d["default_sets"].toArray())
+			for (const QJsonValue e : d["sets"][QString::number(id.toInt())]["emoticons"].toArray()) {
+				QJsonValue u = e["animated"].isObject() ? e["animated"] : e["urls"];
+				globalEmotes[e["name"].toString()] = {(u["2"].isString() ? u["2"] : u["1"]).toString(),
+								      false, 1};
+			}
+	});
+	getJson("https://7tv.io/v3/emote-sets/global", [this](const QJsonDocument &d) {
+		for (const QJsonValue e : d["emotes"].toArray())
+			globalEmotes[e["name"].toString()] = {
+				"https:" + e["data"]["host"]["url"].toString() + "/2x.webp",
+				(e["flags"].toInt() & 1) || (e["data"]["flags"].toInt() & 256), 2};
+	});
+}
+
+void ChatWorker::apply(const ChatConfig &c)
+{
+	if (!net)
+		init();
+	bool channelChanged = c.channel != cfg.channel;
+	cfg = c;
+	relayout = true;
+	if (!channelChanged)
+		return;
+	msgs.clear();
+	roomId.clear();
+	channelEmotes.clear();
+	channelBadges.clear();
+	ffzBadges.clear();
+	sock->abort();
+	if (!cfg.channel.isEmpty())
+		openSocket();
+}
+
+void ChatWorker::openSocket()
+{
+	buf.clear();
+	if (cfg.channel.isEmpty())
+		return;
+	if (QSslSocket::supportsSsl())
+		sock->connectToHostEncrypted("irc.chat.twitch.tv", 6697);
+	else
+		sock->connectToHost("irc.chat.twitch.tv", 6667);
+}
+
+void ChatWorker::handle(const QString &line)
+{
+	IrcMessage m = parseIrc(line);
+	auto removeIf = [this](auto pred) {
+		msgs.erase(std::remove_if(msgs.begin(), msgs.end(), pred), msgs.end());
+		dirty = true;
+	};
+	if (m.cmd == "PING") {
+		sock->write("PONG :" + m.trailing.toUtf8() + "\r\n");
+	} else if (m.cmd == "RECONNECT") {
+		sock->disconnectFromHost();
+	} else if (m.cmd == "ROOMSTATE" && m.tags.contains("room-id") && m.tags["room-id"] != roomId) {
+		roomId = m.tags["room-id"];
+		fetchChannel();
+	} else if (m.cmd == "PRIVMSG") {
+		addChat(m, false);
+	} else if (m.cmd == "USERNOTICE" && cfg.alerts) {
+		addChat(m, true);
+	} else if (m.cmd == "CLEARCHAT") {
+		QString uid = m.tags["target-user-id"];
+		removeIf([&](const ChatMessage &x) { return m.trailing.isEmpty() || x.userId == uid; });
+	} else if (m.cmd == "CLEARMSG") {
+		QString id = m.tags["target-msg-id"];
+		removeIf([&](const ChatMessage &x) { return x.id == id; });
+	}
+}
+
+/* ---------------------------------------------------------- providers ---- */
+
+void ChatWorker::getJson(const QString &url, std::function<void(const QJsonDocument &)> cb)
+{
+	QNetworkRequest req{QUrl(url)};
+	req.setHeader(QNetworkRequest::UserAgentHeader, "ChatSource");
+	QNetworkReply *r = net->get(req);
+	connect(r, &QNetworkReply::finished, this, [this, r, cb, room = roomId] {
+		r->deleteLater();
+		if (r->error() == QNetworkReply::NoError && (room.isEmpty() || room == roomId))
+			cb(QJsonDocument::fromJson(r->readAll()));
+	});
+}
+
+void ChatWorker::fetchChannel()
+{
+	getJson("https://api.ivr.fi/v2/twitch/badges/channel?login=" + cfg.channel, [this](const QJsonDocument &d) {
+		for (const QJsonValue s : d.array())
+			for (const QJsonValue v : s["versions"].toArray())
+				channelBadges[s["set_id"].toString() + '/' + v["id"].toString()] =
+					v["image_url_2x"].toString();
+	});
+	getJson("https://api.betterttv.net/3/cached/users/twitch/" + roomId, [this](const QJsonDocument &d) {
+		for (const char *key : {"channelEmotes", "sharedEmotes"})
+			for (const QJsonValue e : d[key].toArray())
+				channelEmotes[e["code"].toString()] = {
+					"https://cdn.betterttv.net/emote/" + e["id"].toString() + "/2x.webp", false, 0};
+	});
+	getJson("https://api.frankerfacez.com/v1/room/id/" + roomId, [this](const QJsonDocument &d) {
+		QJsonValue room = d["room"];
+		if (room["mod_urls"].isObject())
+			ffzBadges["moderator"] = room["mod_urls"]["2"].toString(room["mod_urls"]["1"].toString());
+		if (room["vip_badge"].isObject())
+			ffzBadges["vip"] = room["vip_badge"]["2"].toString(room["vip_badge"]["1"].toString());
+		for (const QJsonValue set : d["sets"].toObject())
+			for (const QJsonValue e : set["emoticons"].toArray()) {
+				QJsonValue u = e["animated"].isObject() ? e["animated"] : e["urls"];
+				channelEmotes[e["name"].toString()] = {(u["2"].isString() ? u["2"] : u["1"]).toString(),
+								       false, 1};
+			}
+	});
+	getJson("https://7tv.io/v3/users/twitch/" + roomId, [this](const QJsonDocument &d) {
+		for (const QJsonValue e : d["emote_set"]["emotes"].toArray())
+			channelEmotes[e["name"].toString()] = {
+				"https:" + e["data"]["host"]["url"].toString() + "/2x.webp",
+				(e["flags"].toInt() & 1) || (e["data"]["flags"].toInt() & 256), 2};
+	});
+}
+
+std::shared_ptr<ChatImage> ChatWorker::image(const QString &url)
+{
+	auto &img = images[url];
+	if (img)
+		return img;
+	img = std::make_shared<ChatImage>();
+	QNetworkRequest req{QUrl(url)};
+	req.setHeader(QNetworkRequest::UserAgentHeader, "ChatSource");
+	QNetworkReply *r = net->get(req);
+	connect(r, &QNetworkReply::finished, this, [this, r, img] {
+		r->deleteLater();
+		QByteArray data = r->readAll();
+		QBuffer b(&data);
+		QImageReader rd(&b);
+		for (QImage f; img->frames.size() < 1000 && rd.read(&f);) {
+			img->frames << f.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+			img->delays << (rd.nextImageDelay() > 10 ? rd.nextImageDelay() : 100);
+			img->total += img->delays.last();
+		}
+		relayout = true;
+	});
+	return img;
+}
+
+const ChatWorker::Emote *ChatWorker::findEmote(const QString &word) const
+{
+	const bool on[] = {cfg.bttv, cfg.ffz, cfg.stv};
+	for (auto *map : {&channelEmotes, &globalEmotes}) {
+		auto it = map->constFind(word);
+		if (it != map->cend() && on[it->provider])
+			return &*it;
+	}
+	return nullptr;
+}
+
+QString ChatWorker::badgeUrl(const QString &badge) const
+{
+	QString set = badge.section('/', 0, 0);
+	if (cfg.ffz && ffzBadges.contains(set))
+		return ffzBadges[set];
+	return channelBadges.value(badge, globalBadges.value(badge));
+}
+
+/* ----------------------------------------------------------- messages ---- */
+
+void ChatWorker::addWords(QVector<ChatToken> &out, const QString &text, const QColor &c, bool bold, bool italic,
+			  const QString &emotesTag, const QString &skipWord)
+{
+	QHash<qsizetype, QString> twitch; // code point offset -> emote id
+	for (const QString &e : emotesTag.split('/', Qt::SkipEmptyParts))
+		for (const QString &r : e.section(':', 1).split(','))
+			twitch[r.section('-', 0, 0).toLongLong()] = e.section(':', 0, 0);
+
+	const QList<uint> cps = text.toUcs4();
+	for (qsizetype i = 0, start = 0; i <= cps.size(); i++) {
+		if (i < cps.size() && cps[i] != ' ')
+			continue;
+		QString w = QString::fromUcs4(reinterpret_cast<const char32_t *>(cps.data()) + start, i - start);
+		ChatToken t{ChatToken::Image, {}, c, bold, italic};
+		if (w.isEmpty() || (start == 0 && w.compare(skipWord, Qt::CaseInsensitive) == 0)) {
+			start = i + 1;
+			continue;
+		}
+		if (twitch.contains(start)) {
+			t.text = "https://static-cdn.jtvnw.net/emoticons/v2/" + twitch[start] + "/default/dark/2.0";
+		} else if (const Emote *e = findEmote(w)) {
+			t.text = e->url;
+			t.zeroWidth = e->zeroWidth;
+		} else {
+			t.type = ChatToken::Text;
+			t.text = w;
+		}
+		out << t;
+		start = i + 1;
+	}
+}
+
+void ChatWorker::addChat(const IrcMessage &m, bool alert)
+{
+	const auto &t = m.tags;
+	QString login = m.prefix.section('!', 0, 0), text = m.trailing;
+	bool action = text.startsWith("\x01"
+				      "ACTION ");
+	if (action)
+		text = text.mid(8).remove(QChar(1));
+	if (!alert && (cfg.ignored.contains(login, Qt::CaseInsensitive) || (cfg.hideCommands && text.startsWith('!'))))
+		return;
+
+	ChatMessage msg;
+	msg.id = t["id"];
+	msg.userId = t["user-id"];
+	msg.born = now();
+	msg.kind = alert                                  ? ChatMessage::Alert
+		   : t["msg-id"] == "highlighted-message" ? ChatMessage::Highlight
+							  : ChatMessage::Normal;
+	QColor name = !cfg.userColors        ? cfg.text
+		      : t["color"].isEmpty() ? QColor(DEFAULT_COLORS[qHash(login) % 15])
+					     : QColor(t["color"]);
+	auto &tk = msg.tokens;
+
+	if (alert) {
+		addWords(tk, t["system-msg"], cfg.text, true, false);
+		if (!text.isEmpty())
+			tk << ChatToken{ChatToken::Break};
+	}
+
+	QString parent = t["reply-parent-display-name"];
+	if (cfg.replies && !parent.isEmpty()) {
+		QColor dim = cfg.text;
+		dim.setAlphaF(0.6f);
+		QString body = t["reply-parent-msg-body"];
+		addWords(tk,
+			 QString(QChar(0x21AA)) + " @" + parent + ": " +
+				 (body.size() > 60 ? body.left(57) + "..." : body),
+			 dim, false, true);
+		tk << ChatToken{ChatToken::Break};
+	}
+
+	if (!alert || !text.isEmpty()) {
+		if (cfg.badges)
+			for (const QString &b : t["badges"].split(',', Qt::SkipEmptyParts))
+				if (QString url = badgeUrl(b); !url.isEmpty())
+					tk << ChatToken{ChatToken::Image, url, {}, false, false, false, true};
+		QString display = t["display-name"].isEmpty() ? login : t["display-name"];
+		tk << ChatToken{ChatToken::Text, display + (action ? "" : ":"), name, true};
+		addWords(tk, text, action ? name : cfg.text, false, action, t["emotes"],
+			 parent.isEmpty() ? QString() : '@' + t["reply-parent-user-login"]);
+	}
+
+	msgs.push_back(std::move(msg));
+	layout(msgs.back());
+	while (msgs.size() > (size_t)qMax(1, cfg.maxMsgs))
+		msgs.pop_front();
+	dirty = true;
+}
+
+/* ---------------------------------------------------------- rendering ---- */
+
+void ChatWorker::layout(ChatMessage &m)
+{
+	struct Item {
+		const ChatToken *t;
+		std::shared_ptr<ChatImage> img;
+		int x, w, h, line;
+	};
+	auto fontFor = [this](const ChatToken &t) {
+		QFont f = cfg.font;
+		f.setBold(t.bold || f.bold());
+		f.setItalic(t.italic || f.italic());
+		return f;
+	};
+	QFontMetrics fm(cfg.font);
+	const int fh = fm.height(), eh = qRound(fh * cfg.emoteScale), space = fm.horizontalAdvance(' ');
+	const int inner = qMax(1, cfg.width - 2 * cfg.msgPad);
+	QVector<Item> items;
+	QVector<int> lineH{fh}, lineW{0};
+
+	for (const ChatToken &t : m.tokens) {
+		if (t.type == ChatToken::Break) {
+			lineH << fh;
+			lineW << 0;
+			continue;
+		}
+		Item it{&t, nullptr, 0, 0, fh, 0};
+		if (t.type == ChatToken::Image) {
+			it.img = image(t.text);
+			it.h = t.badge ? fh : eh;
+			const auto &f = it.img->frames;
+			it.w = f.isEmpty() ? 0 : f[0].width() * it.h / qMax(1, f[0].height());
+			if (t.zeroWidth && !items.isEmpty() && items.last().line == lineW.size() - 1) {
+				const Item &base = items.last();
+				it.x = base.x + (base.w - it.w) / 2;
+				it.line = base.line;
+				items << it;
+				continue;
+			}
+		} else {
+			it.w = QFontMetrics(fontFor(t)).horizontalAdvance(t.text);
+		}
+		if (it.w <= 0)
+			continue;
+		int x = lineW.last() ? lineW.last() + (items.last().t->badge ? 3 : space) : 0;
+		if (x > 0 && x + it.w > inner) {
+			lineH << fh;
+			lineW << 0;
+			x = 0;
+		}
+		it.x = x;
+		it.line = int(lineW.size() - 1);
+		lineW.last() = x + it.w;
+		lineH.last() = qMax(lineH.last(), it.h);
+		items << it;
+	}
+
+	QVector<int> lineY{0};
+	for (int h : lineH)
+		lineY << lineY.last() + h;
+	m.cache = QImage(cfg.width, lineY.last() + 2 * cfg.msgPad, QImage::Format_ARGB32_Premultiplied);
+	m.cache.fill(Qt::transparent);
+	m.anims.clear();
+
+	QPainter p(&m.cache);
+	p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
+	QColor bg = m.kind == ChatMessage::Normal ? cfg.msgBg : cfg.highlight;
+	if (bg.alpha()) {
+		p.setPen(Qt::NoPen);
+		p.setBrush(bg);
+		p.drawRoundedRect(m.cache.rect(), cfg.radius, cfg.radius);
+	}
+	for (const Item &it : items) {
+		int x = cfg.msgPad + it.x + (inner - lineW[it.line]) * cfg.align / 2;
+		int y = cfg.msgPad + lineY[it.line] + (lineH[it.line] - it.h) / 2;
+		if (it.img) {
+			if (it.img->frames.size() > 1)
+				m.anims << ChatMessage::Anim{QRect(x, y, it.w, it.h), it.img};
+			else if (!it.img->frames.isEmpty())
+				p.drawImage(QRect(x, y, it.w, it.h), it.img->frames[0]);
+			continue;
+		}
+		QFont f = fontFor(*it.t);
+		p.setFont(f);
+		if (cfg.shadowOn) {
+			p.setPen(cfg.shadow);
+			p.drawText(x + 2, y + fm.ascent() + 2, it.t->text);
+		}
+		if (cfg.outlineOn && cfg.outlineSize > 0) {
+			QPainterPath path;
+			path.addText(x, y + fm.ascent(), f, it.t->text);
+			p.strokePath(path, QPen(cfg.outline, cfg.outlineSize * 2.0, Qt::SolidLine, Qt::RoundCap,
+						Qt::RoundJoin));
+		}
+		p.setPen(it.t->color);
+		p.drawText(x, y + fm.ascent(), it.t->text);
+	}
+}
+
+void ChatWorker::compose()
+{
+	const qint64 t = now(), fadeMs = cfg.fadeSec * 1000LL;
+	if (relayout) {
+		for (auto &m : msgs)
+			layout(m);
+		relayout = false;
+		dirty = true;
+	}
+	while (fadeMs > 0 && !msgs.empty() && t - msgs.front().born > fadeMs + 500) {
+		msgs.pop_front();
+		dirty = true;
+	}
+	bool animating = false;
+	for (const auto &m : msgs)
+		animating |= (cfg.anim && t - m.born < 300) || (fadeMs > 0 && t - m.born > fadeMs) ||
+			     !m.anims.isEmpty();
+	if (!dirty && !animating)
+		return;
+	dirty = false;
+
+	QImage canvas(qMax(1, cfg.width), qMax(1, cfg.height), QImage::Format_ARGB32_Premultiplied);
+	canvas.fill(cfg.bg);
+	QPainter p(&canvas);
+	int y = cfg.newestTop ? 0 : cfg.height;
+	for (auto it = msgs.rbegin(); it != msgs.rend() && (cfg.newestTop ? y < cfg.height : y > 0); ++it) {
+		const qint64 age = t - it->born;
+		const int h = it->cache.height();
+		double a = 1.0, dx = 0.0;
+		if (cfg.anim && age < 300) {
+			a = age / 300.0;
+			dx = cfg.anim == 2 ? (1.0 - a) * (cfg.align == 2 ? 60 : -60) : 0.0;
+		}
+		if (fadeMs > 0 && age > fadeMs)
+			a *= qMax(0.0, 1.0 - (age - fadeMs) / 500.0);
+		const QPoint pos(qRound(dx), cfg.newestTop ? y : y - h);
+		y += cfg.newestTop ? h + cfg.spacing : -(h + cfg.spacing);
+		p.setOpacity(a);
+		p.drawImage(pos, it->cache);
+		for (const auto &an : it->anims)
+			p.drawImage(an.rect.topLeft() + pos, an.img->frame(t, an.rect.height()));
+	}
+	p.end();
+	onFrame(canvas);
+}

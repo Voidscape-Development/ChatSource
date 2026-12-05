@@ -1,59 +1,50 @@
-# OBS Plugin Template
+# ChatSource
 
-## Introduction
+An OBS Studio plugin that adds a **Chat** source: Twitch chat rendered natively inside OBS. It needs no browser source, overlay website or login.
 
-The plugin template is meant to be used as a starting point for OBS Studio plugin development. It includes:
+## Features
 
-* Boilerplate plugin source code
-* A CMake project file
-* GitHub Actions workflows and repository actions
+- **Anonymous connection**: type a channel name and you're done. It's read-only, with no OAuth.
+- **Emotes**: Twitch, BetterTTV, FrankerFaceZ and 7TV, global and channel. Animated emotes and 7TV zero-width emotes are supported.
+- **Badges**: broadcaster, moderator, VIP, subscriber, bits and every other Twitch badge, plus FFZ custom moderator and VIP badges.
+- **Chat events**: `/me` actions, highlighted messages, reply context, and sub, resub, gift and raid alerts.
+- **Moderation sync**: deleted messages, timeouts, bans and chat clears are removed live.
+- **Customization**: font, colors, Twitch name colors, background, message bubbles, corner radius, padding, spacing, outline, shadow, emote scale, alignment, newest-at-top or newest-at-bottom, max messages, fade-out, and fade or slide entry animations. You can also hide `!commands` and ignore bots or users.
+- **Theme presets**: Default, Bubble, Minimal and Compact. A theme is a starting point you can keep tweaking.
 
-## Supported Build Environments
+## How it works
 
-| Platform  | Tool   |
-|-----------|--------|
-| Windows   | Visual Studio 17 2022 |
-| macOS     | XCode 16.0 |
-| Windows, macOS  | CMake 3.30.5 |
-| Ubuntu 24.04 | CMake 3.28.3 |
-| Ubuntu 24.04 | `ninja-build` |
-| Ubuntu 24.04 | `pkg-config`
-| Ubuntu 24.04 | `build-essential` |
+Each Chat source runs a worker thread that connects to Twitch IRC (`irc.chat.twitch.tv`, TLS) and loads emotes and badges from these APIs:
 
-## Quick Start
+| Data | Source |
+| --- | --- |
+| Badges | `api.ivr.fi` (public, no auth) |
+| BTTV | `api.betterttv.net` |
+| FFZ | `api.frankerfacez.com` |
+| 7TV | `7tv.io` |
 
-An absolute bare-bones [Quick Start Guide](https://github.com/obsproject/obs-plugintemplate/wiki/Quick-Start-Guide) is available in the wiki.
+Messages are laid out and drawn with Qt (`QPainter`) into a premultiplied frame, which is uploaded to an OBS texture. Each message is cached as a bitmap, so only animated emotes, fades and entry animations are redrawn, at about 30 fps.
 
-## Documentation
+## Building
 
-All documentation can be found in the [Plugin Template Wiki](https://github.com/obsproject/obs-plugintemplate/wiki).
+This repository uses the [OBS plugin template](https://github.com/obsproject/obs-plugintemplate) build system. CI builds Windows, macOS and Ubuntu packages through GitHub Actions.
 
-Suggested reading to get up and running:
+Local Linux build (Ubuntu 24.04):
 
-* [Getting started](https://github.com/obsproject/obs-plugintemplate/wiki/Getting-Started)
-* [Build system requirements](https://github.com/obsproject/obs-plugintemplate/wiki/Build-System-Requirements)
-* [Build system options](https://github.com/obsproject/obs-plugintemplate/wiki/CMake-Build-System-Options)
+```sh
+sudo apt install libobs-dev qt6-base-dev qt6-image-formats-plugins
+cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build
+```
 
-## GitHub Actions & CI
+On Windows and macOS, use the CMake presets (`cmake --preset windows-x64` / `cmake --preset macos`). They download OBS sources, obs-deps and Qt6 automatically.
 
-Default GitHub Actions workflows are available for the following repository actions:
+## Source layout
 
-* `push`: Run for commits or tags pushed to `master` or `main` branches.
-* `pr-pull`: Run when a Pull Request has been pushed or synchronized.
-* `dispatch`: Run when triggered by the workflow dispatch in GitHub's user interface.
-* `build-project`: Builds the actual project and is triggered by other workflows.
-* `check-format`: Checks CMake and plugin source code formatting and is triggered by other workflows.
+- `src/chat-source.cpp`: OBS source registration, settings UI, theme presets and texture upload
+- `src/chat-worker.cpp`: IRC client, emote and badge providers, image decoding, layout and compositing
+- `data/locale/en-US.ini`: UI strings
 
-The workflows make use of GitHub repository actions (contained in `.github/actions`) and build scripts (contained in `.github/scripts`) which are not needed for local development, but might need to be adjusted if additional/different steps are required to build the plugin.
+## License
 
-### Retrieving build artifacts
-
-Successful builds on GitHub Actions will produce build artifacts that can be downloaded for testing. These artifacts are commonly simple archives and will not contain package installers or installation programs.
-
-### Building a Release
-
-To create a release, an appropriately named tag needs to be pushed to the `main`/`master` branch using semantic versioning (e.g., `12.3.4`, `23.4.5-beta2`). A draft release will be created on the associated repository with generated installer packages or installation programs attached as release artifacts.
-
-## Signing and Notarizing on macOS
-
-Basic concepts of codesigning and notarization on macOS are explained in the correspodning [Wiki article](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS) which has a specific section for the [GitHub Actions setup](https://github.com/obsproject/obs-plugintemplate/wiki/Codesigning-On-macOS#setting-up-code-signing-for-github-actions).
+GPL-2.0, see [LICENSE](LICENSE).
