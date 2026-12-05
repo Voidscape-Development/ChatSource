@@ -1,15 +1,17 @@
 {
-    "display_name": "Plugin Template for OBS",
+    "display_name": "ChatSource",
     "id": "00000000-0000-0000-0000-000000000000",
     "version": "1.0.0",
-    "authors": ["Your Name"],
-    "name": "plugintemplate-for-obs",
-    "description": "A plugin template to build plugins from.",
-    "long_description": "A template plugin for OBS Studio that can be used as a starting point for developing new plugins.",
+    "authors": [
+        "Voidscape Development"
+    ],
+    "name": "chatsource",
+    "description": "Native Twitch chat source with BTTV, FFZ and 7TV emotes.",
+    "long_description": "Adds a Chat source that renders Twitch chat natively, with Twitch, BetterTTV, FrankerFaceZ and 7TV emotes, role badges, moderation sync, alerts and theme presets.",
     "urls": {
-        "repository": "<URL TO YOUR REPOSITORY>",
-        "website": "<URL TO YOUR WEBSITE>",
-        "support": "<URL TO YOUR SUPPORT PAGE>"
+        "repository": "https://github.com/Voidscape-Development/ChatSource",
+        "website": "https://github.com/Voidscape-Development/ChatSource",
+        "support": "https://github.com/Voidscape-Development/ChatSource/issues"
     },
     "has_banner": false,
     "has_icon": false
