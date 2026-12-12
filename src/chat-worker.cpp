@@ -113,6 +113,9 @@ void ChatWorker::init()
 			handle(QString::fromUtf8(buf.left(i)));
 	});
 
+	fake = new QTimer(this);
+	connect(fake, &QTimer::timeout, this, &ChatWorker::fakeChat);
+
 	auto *tick = new QTimer(this);
 	connect(tick, &QTimer::timeout, this, &ChatWorker::compose);
 	tick->start(33);
@@ -152,6 +155,10 @@ void ChatWorker::apply(const ChatConfig &c)
 	bool channelChanged = c.channel != cfg.channel;
 	cfg = c;
 	relayout = true;
+	if (cfg.test)
+		fake->start(qMax(100, cfg.testMs));
+	else
+		fake->stop();
 	if (!channelChanged)
 		return;
 	msgs.clear();
@@ -200,6 +207,44 @@ void ChatWorker::handle(const QString &line)
 		QString id = m.tags["target-msg-id"];
 		removeIf([&](const ChatMessage &x) { return x.id == id; });
 	}
+}
+
+// Test mode: synthetic IRC lines that go through the same pipeline as real chat
+void ChatWorker::fakeChat()
+{
+	static const char *users[] = {"Viewer42", "ModMan", "pixel_pal", "NightOwl", "xX_Gamer_Xx", "CozyCat"};
+	static const char *badges[] = {"broadcaster/1", "moderator/1", "vip/1",  "subscriber/0", "premium/1",
+				       "partner/1",     "turbo/1",     "bits/1", "founder/0"};
+	static const char *texts[] = {
+		"Kappa hello chat!",
+		"that was insane EZ Clap",
+		"\x01"
+		"ACTION dances around\x01",
+		"LUL KKona",
+		"first time here, loving the stream so far! this message is long enough to wrap onto another line",
+		"!uptime",
+		"peepoHappy AYAYA",
+		"GG"};
+	auto *rng = QRandomGenerator::global();
+	int u = rng->bounded(6), roll = rng->bounded(100), n = rng->bounded(3);
+	QStringList b;
+	while (n-- > 0)
+		b << badges[rng->bounded(9)];
+	QString text = texts[rng->bounded(8)];
+	QString tags =
+		QString("badges=%1;color=%2;display-name=%3;emotes=%4;id=fake%5;user-id=%6")
+			.arg(b.join(','), DEFAULT_COLORS[u * 2], users[u], text.startsWith("Kappa") ? "25:0-4" : "")
+			.arg(rng->generate())
+			.arg(u);
+	if (roll < 8)
+		tags += ";system-msg=" + QString(users[u]) + "\\ssubscribed\\sfor\\s12\\smonths!";
+	else if (roll < 15)
+		tags += ";msg-id=highlighted-message";
+	else if (roll < 25)
+		tags += QString(";reply-parent-display-name=%1;reply-parent-user-login=%1;reply-parent-msg-body=GG")
+				.arg(users[(u + 1) % 6]);
+	handle(QString("@%1 :%2!%2@%2.tmi.twitch.tv %3 #test :%4")
+		       .arg(tags, QString(users[u]).toLower(), roll < 8 ? "USERNOTICE" : "PRIVMSG", text));
 }
 
 /* ---------------------------------------------------------- providers ---- */
@@ -254,13 +299,18 @@ void ChatWorker::fetchChannel()
 std::shared_ptr<ChatImage> ChatWorker::image(const QString &url)
 {
 	auto &img = images[url];
-	if (img)
-		return img;
-	img = std::make_shared<ChatImage>();
+	if (!img)
+		fetchImage(url, img = std::make_shared<ChatImage>(), 0);
+	return img;
+}
+
+// Downloads can fail transiently (e.g. dropped HTTP/2 streams): retry so badges and emotes don't stay blank
+void ChatWorker::fetchImage(const QString &url, std::shared_ptr<ChatImage> img, int tries)
+{
 	QNetworkRequest req{QUrl(url)};
 	req.setHeader(QNetworkRequest::UserAgentHeader, "ChatSource");
 	QNetworkReply *r = net->get(req);
-	connect(r, &QNetworkReply::finished, this, [this, r, img] {
+	connect(r, &QNetworkReply::finished, this, [this, r, url, img, tries] {
 		r->deleteLater();
 		QByteArray data = r->readAll();
 		QBuffer b(&data);
@@ -270,9 +320,10 @@ std::shared_ptr<ChatImage> ChatWorker::image(const QString &url)
 			img->delays << (rd.nextImageDelay() > 10 ? rd.nextImageDelay() : 100);
 			img->total += img->delays.last();
 		}
+		if (img->frames.isEmpty() && tries < 4)
+			QTimer::singleShot(1000 << tries, this, [=] { fetchImage(url, img, tries + 1); });
 		relayout = true;
 	});
-	return img;
 }
 
 const ChatWorker::Emote *ChatWorker::findEmote(const QString &word) const
@@ -417,7 +468,7 @@ void ChatWorker::layout(ChatMessage &m)
 		Item it{&t, nullptr, 0, 0, fh, 0};
 		if (t.type == ChatToken::Image) {
 			it.img = image(t.text);
-			it.h = t.badge ? fh : eh;
+			it.h = t.badge ? qRound(fh * cfg.badgeScale) : eh;
 			const auto &f = it.img->frames;
 			it.w = f.isEmpty() ? 0 : f[0].width() * it.h / qMax(1, f[0].height());
 			if (t.zeroWidth && !items.isEmpty() && items.last().line == lineW.size() - 1) {
@@ -489,24 +540,26 @@ void ChatWorker::layout(ChatMessage &m)
 
 void ChatWorker::compose()
 {
-	const qint64 t = now(), fadeMs = cfg.fadeSec * 1000LL;
+	const qint64 t = now(), fadeMs = cfg.fadeSec * 1000LL, animMs = qMax(1, cfg.animMs);
 	if (relayout) {
 		for (auto &m : msgs)
 			layout(m);
 		relayout = false;
 		dirty = true;
 	}
-	while (fadeMs > 0 && !msgs.empty() && t - msgs.front().born > fadeMs + 500) {
+	while (fadeMs > 0 && !msgs.empty() && t - msgs.front().born > fadeMs + animMs) {
 		msgs.pop_front();
 		dirty = true;
 	}
 	bool animating = false;
 	for (const auto &m : msgs)
-		animating |= (cfg.anim && t - m.born < 300) || (fadeMs > 0 && t - m.born > fadeMs) ||
+		animating |= (cfg.anim && t - m.born < animMs) || (fadeMs > 0 && t - m.born > fadeMs) ||
 			     !m.anims.isEmpty();
-	if (!dirty && !animating)
+	// Keep drawing one frame past the end of an animation so it settles fully opaque and in place
+	if (!dirty && !animating && !animated)
 		return;
 	dirty = false;
+	animated = animating;
 
 	QImage canvas(qMax(1, cfg.width), qMax(1, cfg.height), QImage::Format_ARGB32_Premultiplied);
 	canvas.fill(cfg.bg);
@@ -516,12 +569,12 @@ void ChatWorker::compose()
 		const qint64 age = t - it->born;
 		const int h = it->cache.height();
 		double a = 1.0, dx = 0.0;
-		if (cfg.anim && age < 300) {
-			a = age / 300.0;
+		if (cfg.anim && age < animMs) {
+			a = double(age) / animMs;
 			dx = cfg.anim == 2 ? (1.0 - a) * (cfg.align == 2 ? 60 : -60) : 0.0;
 		}
 		if (fadeMs > 0 && age > fadeMs)
-			a *= qMax(0.0, 1.0 - (age - fadeMs) / 500.0);
+			a *= qMax(0.0, 1.0 - double(age - fadeMs) / animMs);
 		const QPoint pos(qRound(dx), cfg.newestTop ? y : y - h);
 		y += cfg.newestTop ? h + cfg.spacing : -(h + cfg.spacing);
 		p.setOpacity(a);

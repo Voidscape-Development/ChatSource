@@ -73,6 +73,10 @@ static void update(void *data, obs_data_t *s)
 	c.anim = (int)obs_data_get_int(s, "animation");
 	c.align = (int)obs_data_get_int(s, "align");
 	c.emoteScale = obs_data_get_double(s, "emote_scale");
+	c.badgeScale = obs_data_get_double(s, "badge_scale");
+	c.animMs = (int)obs_data_get_int(s, "anim_ms");
+	c.test = obs_data_get_bool(s, "test_mode");
+	c.testMs = (int)(obs_data_get_double(s, "test_interval") * 1000);
 	for (const QString &u : QString(obs_data_get_string(s, "ignored_users")).split(',', Qt::SkipEmptyParts))
 		c.ignored << u.trimmed();
 
@@ -101,6 +105,9 @@ static void defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "animation", 1);
 	obs_data_set_default_int(s, "preset", -1);
 	obs_data_set_default_double(s, "emote_scale", 1.5);
+	obs_data_set_default_double(s, "badge_scale", 1.0);
+	obs_data_set_default_int(s, "anim_ms", 300);
+	obs_data_set_default_double(s, "test_interval", 1.5);
 	obs_data_set_default_string(s, "ignored_users", "Nightbot, StreamElements, Streamlabs, Moobot");
 	for (const char *k : {"user_colors", "outline", "show_badges", "bttv", "ffz", "seventv", "hide_commands",
 			      "show_alerts", "show_replies"})
@@ -137,6 +144,8 @@ static obs_properties_t *properties(void *)
 
 	obs_properties_t *p = obs_properties_create();
 	obs_properties_add_text(p, "channel", T("Channel"), OBS_TEXT_DEFAULT);
+	obs_properties_add_bool(p, "test_mode", T("TestMode"));
+	obs_properties_add_float_slider(p, "test_interval", T("TestInterval"), 0.1, 10.0, 0.1);
 	obs_property_t *preset =
 		obs_properties_add_list(p, "preset", T("Theme"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(preset, T("Theme.Pick"), -1);
@@ -153,9 +162,9 @@ static obs_properties_t *properties(void *)
 	obs_properties_add_color_alpha(look, "bg_color", T("BackgroundColor"));
 	obs_properties_add_color_alpha(look, "msg_bg_color", T("MessageBackground"));
 	obs_properties_add_color_alpha(look, "highlight_color", T("HighlightColor"));
-	obs_properties_add_int_slider(look, "msg_radius", T("CornerRadius"), 0, 40, 1);
-	obs_properties_add_int_slider(look, "msg_padding", T("MessagePadding"), 0, 40, 1);
-	obs_properties_add_int_slider(look, "msg_spacing", T("MessageSpacing"), 0, 40, 1);
+	obs_properties_add_int_slider(look, "msg_radius", T("CornerRadius"), 0, 100, 1);
+	obs_properties_add_int_slider(look, "msg_padding", T("MessagePadding"), 0, 100, 1);
+	obs_properties_add_int_slider(look, "msg_spacing", T("MessageSpacing"), 0, 100, 1);
 	obs_properties_add_bool(look, "outline", T("Outline"));
 	obs_properties_add_color_alpha(look, "outline_color", T("OutlineColor"));
 	obs_properties_add_int_slider(look, "outline_size", T("OutlineSize"), 1, 10, 1);
@@ -168,6 +177,7 @@ static obs_properties_t *properties(void *)
 	obs_properties_add_int(behavior, "max_messages", T("MaxMessages"), 1, 500, 1);
 	obs_properties_add_int(behavior, "fade_seconds", T("FadeSeconds"), 0, 3600, 1);
 	list(behavior, "animation", {"Animation.None", "Animation.Fade", "Animation.Slide"});
+	obs_properties_add_int_slider(behavior, "anim_ms", T("AnimDuration"), 50, 2000, 10);
 	obs_properties_add_bool(behavior, "hide_commands", T("HideCommands"));
 	obs_properties_add_text(behavior, "ignored_users", T("IgnoredUsers"), OBS_TEXT_DEFAULT);
 	obs_properties_add_bool(behavior, "show_alerts", T("ShowAlerts"));
@@ -175,7 +185,8 @@ static obs_properties_t *properties(void *)
 
 	obs_properties_t *emotes = addGroup(p, "EmotesBadges");
 	obs_properties_add_bool(emotes, "show_badges", T("ShowBadges"));
-	obs_properties_add_float_slider(emotes, "emote_scale", T("EmoteScale"), 0.5, 4.0, 0.1);
+	obs_properties_add_float_slider(emotes, "emote_scale", T("EmoteScale"), 0.25, 6.0, 0.05);
+	obs_properties_add_float_slider(emotes, "badge_scale", T("BadgeScale"), 0.5, 3.0, 0.1);
 	obs_properties_add_bool(emotes, "bttv", "BetterTTV");
 	obs_properties_add_bool(emotes, "ffz", "FrankerFaceZ");
 	obs_properties_add_bool(emotes, "seventv", "7TV");
