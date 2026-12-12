@@ -9,7 +9,8 @@ An OBS Studio plugin that adds a **Chat** source: Twitch chat rendered natively 
 - **Badges**: broadcaster, moderator, VIP, subscriber, bits and every other Twitch badge, plus FFZ custom moderator and VIP badges.
 - **Chat events**: `/me` actions, highlighted messages, reply context, and sub, resub, gift and raid alerts.
 - **Moderation sync**: deleted messages, timeouts, bans and chat clears are removed live.
-- **Customization**: font, colors, Twitch name colors, background, message bubbles, corner radius, padding, spacing, outline, shadow, emote scale, alignment, newest-at-top or newest-at-bottom, max messages, fade-out, and fade or slide entry animations. You can also hide `!commands` and ignore bots or users.
+- **Customization**: font, colors, Twitch name colors, background, message bubbles, corner radius, padding, spacing, outline, shadow, emote and badge scale, alignment, newest-at-top or newest-at-bottom, max messages, fade-out, and fade or slide entry animations with adjustable duration. You can also hide `!commands` and ignore bots or users.
+- **Test mode**: generates fake chat (badges, emotes, `/me`, replies, highlights and sub alerts) so you can style the source without a live channel.
 - **Theme presets**: Default, Bubble, Minimal and Compact. A theme is a starting point you can keep tweaking.
 
 ## How it works
