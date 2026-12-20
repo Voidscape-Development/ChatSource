@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QImage>
 #include <QObject>
+#include <QRegularExpression>
 #include <QStringList>
 #include <deque>
 #include <functional>
@@ -15,16 +16,30 @@ class QNetworkAccessManager;
 class QJsonDocument;
 class QTimer;
 
+// A style rule: messages matching it get its overrides; later rules win
+struct ChatRule {
+	enum Match { Everyone, Badge, User, Keyword, Type, Regex } match = Everyone;
+	QStringList values;
+	QRegularExpression re;
+	QColor name, text, bg, accent; // invalid = unchanged
+	bool bold = false, hide = false;
+	int scale = 100;
+};
+QVector<ChatRule> parseRules(const QString &json);
+
 struct ChatConfig {
 	QString channel;
 	QFont font;
 	QColor text, bg, msgBg, outline, shadow, highlight;
 	bool userColors = true, outlineOn = true, shadowOn = false, badges = true, bttv = true, ffz = true, stv = true,
-	     hideCommands = true, alerts = true, replies = true, newestTop = false, test = false;
+	     hideCommands = true, alerts = true, replies = true, newestTop = false, test = false, stacked = false,
+	     fitWidth = false, timestamps = false;
 	int width = 400, height = 600, radius = 0, msgPad = 4, spacing = 4, outlineSize = 2, maxMsgs = 50, fadeSec = 0,
-	    anim = 1, align = 0, animMs = 300, testMs = 2000;
+	    anim = 1, align = 0, animMs = 300, testMs = 2000, accentWidth = 0, lineSpacing = 0;
 	double emoteScale = 1.5, badgeScale = 1.0;
 	QStringList ignored;
+	QString nameSuffix = ":", timeFormat = "HH:mm";
+	QVector<ChatRule> rules;
 };
 
 struct ChatImage {
@@ -46,6 +61,8 @@ struct ChatMessage {
 	QString id, userId;
 	QVector<ChatToken> tokens;
 	qint64 born = 0;
+	QColor bg, accent; // per-message overrides from rules
+	double scale = 1.0;
 	QImage cache;
 	struct Anim {
 		QRect rect;

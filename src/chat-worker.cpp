@@ -1,5 +1,6 @@
 #include "chat-worker.hpp"
 
+#include <algorithm>
 #include <QBuffer>
 #include <QDateTime>
 #include <QImageReader>
@@ -12,6 +13,7 @@
 #include <QPainterPath>
 #include <QRandomGenerator>
 #include <QSslSocket>
+#include <QTime>
 #include <QTimer>
 
 static const char *DEFAULT_COLORS[] = {"#FF0000", "#0000FF", "#008000", "#B22222", "#FF7F50",
@@ -36,6 +38,33 @@ const QImage &ChatImage::frame(qint64 ms, int h)
 		if ((t -= delays[i]) < 0)
 			return scaled[i];
 	return scaled.last();
+}
+
+QVector<ChatRule> parseRules(const QString &json)
+{
+	QVector<ChatRule> out;
+	for (const QJsonValue v : QJsonDocument::fromJson(json.toUtf8()).array()) {
+		if (!v["enabled"].toBool(true))
+			continue;
+		ChatRule r;
+		r.match = ChatRule::Match(v["match"].toInt());
+		QString val = v["value"].toString();
+		for (const QString &x : val.split(',', Qt::SkipEmptyParts))
+			r.values << x.trimmed();
+		r.re = QRegularExpression(val, QRegularExpression::CaseInsensitiveOption);
+		auto col = [&](const char *k) {
+			return QColor(v[k].toString());
+		};
+		r.name = col("name_color");
+		r.text = col("text_color");
+		r.bg = col("bg_color");
+		r.accent = col("accent_color");
+		r.bold = v["bold"].toBool();
+		r.hide = v["hide"].toBool();
+		r.scale = v["scale"].toInt(100);
+		out << r;
+	}
+	return out;
 }
 
 /* ---------------------------------------------------------------- IRC ---- */
@@ -236,6 +265,8 @@ void ChatWorker::fakeChat()
 			.arg(b.join(','), DEFAULT_COLORS[u * 2], users[u], text.startsWith("Kappa") ? "25:0-4" : "")
 			.arg(rng->generate())
 			.arg(u);
+	if (roll > 90)
+		tags += ";first-msg=1";
 	if (roll < 8)
 		tags += ";system-msg=" + QString(users[u]) + "\\ssubscribed\\sfor\\s12\\smonths!";
 	else if (roll < 15)
@@ -389,29 +420,63 @@ void ChatWorker::addChat(const IrcMessage &m, bool alert)
 		text = text.mid(8).remove(QChar(1));
 	if (!alert && (cfg.ignored.contains(login, Qt::CaseInsensitive) || (cfg.hideCommands && text.startsWith('!'))))
 		return;
+	QString display = t["display-name"].isEmpty() ? login : t["display-name"],
+		parent = t["reply-parent-display-name"];
+	QStringList badgeSets, kinds;
+	for (const QString &b : t["badges"].split(',', Qt::SkipEmptyParts))
+		badgeSets << b.section('/', 0, 0);
+	const bool hl = t["msg-id"] == "highlighted-message";
+	const bool flags[] = {alert, hl, action, !parent.isEmpty(), t["first-msg"] == "1"};
+	for (int i = 0; i < 5; i++)
+		if (flags[i])
+			kinds << QStringList{"alert", "highlight", "action", "reply", "first"}[i];
 
 	ChatMessage msg;
 	msg.id = t["id"];
 	msg.userId = t["user-id"];
 	msg.born = now();
-	msg.kind = alert                                  ? ChatMessage::Alert
-		   : t["msg-id"] == "highlighted-message" ? ChatMessage::Highlight
-							  : ChatMessage::Normal;
+	msg.kind = alert ? ChatMessage::Alert : hl ? ChatMessage::Highlight : ChatMessage::Normal;
 	QColor name = !cfg.userColors        ? cfg.text
 		      : t["color"].isEmpty() ? QColor(DEFAULT_COLORS[qHash(login) % 15])
 					     : QColor(t["color"]);
+	QColor textColor = cfg.text;
+	bool bold = false;
+	for (const ChatRule &r : cfg.rules) {
+		auto any = [&](const QStringList &hay) {
+			for (const QString &v : r.values)
+				if (r.match == ChatRule::Keyword ? text.contains(v, Qt::CaseInsensitive)
+								 : hay.contains(v, Qt::CaseInsensitive))
+					return true;
+			return false;
+		};
+		bool hit = r.match == ChatRule::Everyone || (r.match == ChatRule::Badge && any(badgeSets)) ||
+			   (r.match == ChatRule::User && any({login, display})) ||
+			   (r.match == ChatRule::Keyword && any({})) || (r.match == ChatRule::Type && any(kinds)) ||
+			   (r.match == ChatRule::Regex && r.re.isValid() && r.re.match(text).hasMatch());
+		if (!hit)
+			continue;
+		if (r.hide)
+			return;
+		name = r.name.isValid() ? r.name : name;
+		textColor = r.text.isValid() ? r.text : textColor;
+		msg.bg = r.bg.isValid() ? r.bg : msg.bg;
+		msg.accent = r.accent.isValid() ? r.accent : msg.accent;
+		msg.scale = r.scale != 100 ? r.scale / 100.0 : msg.scale;
+		bold |= r.bold;
+	}
+	if (!msg.accent.isValid())
+		msg.accent = name;
 	auto &tk = msg.tokens;
 
 	if (alert) {
-		addWords(tk, t["system-msg"], cfg.text, true, false);
+		addWords(tk, t["system-msg"], textColor, true, false);
 		if (!text.isEmpty())
 			tk << ChatToken{ChatToken::Break};
 	}
 
-	QString parent = t["reply-parent-display-name"];
+	QColor dim = textColor;
+	dim.setAlphaF(0.6f);
 	if (cfg.replies && !parent.isEmpty()) {
-		QColor dim = cfg.text;
-		dim.setAlphaF(0.6f);
 		QString body = t["reply-parent-msg-body"];
 		addWords(tk,
 			 QString(QChar(0x21AA)) + " @" + parent + ": " +
@@ -421,13 +486,16 @@ void ChatWorker::addChat(const IrcMessage &m, bool alert)
 	}
 
 	if (!alert || !text.isEmpty()) {
+		if (cfg.timestamps)
+			tk << ChatToken{ChatToken::Text, QTime::currentTime().toString(cfg.timeFormat), dim};
 		if (cfg.badges)
 			for (const QString &b : t["badges"].split(',', Qt::SkipEmptyParts))
 				if (QString url = badgeUrl(b); !url.isEmpty())
 					tk << ChatToken{ChatToken::Image, url, {}, false, false, false, true};
-		QString display = t["display-name"].isEmpty() ? login : t["display-name"];
-		tk << ChatToken{ChatToken::Text, display + (action ? "" : ":"), name, true};
-		addWords(tk, text, action ? name : cfg.text, false, action, t["emotes"],
+		tk << ChatToken{ChatToken::Text, display + (action ? "" : cfg.nameSuffix), name, true};
+		if (cfg.stacked)
+			tk << ChatToken{ChatToken::Break};
+		addWords(tk, text, action ? name : textColor, bold, action, t["emotes"],
 			 parent.isEmpty() ? QString() : '@' + t["reply-parent-user-login"]);
 	}
 
@@ -447,15 +515,17 @@ void ChatWorker::layout(ChatMessage &m)
 		std::shared_ptr<ChatImage> img;
 		int x, w, h, line;
 	};
-	auto fontFor = [this](const ChatToken &t) {
-		QFont f = cfg.font;
+	QFont font = cfg.font;
+	font.setPixelSize(qMax(4, qRound(font.pixelSize() * m.scale)));
+	auto fontFor = [&](const ChatToken &t) {
+		QFont f = font;
 		f.setBold(t.bold || f.bold());
 		f.setItalic(t.italic || f.italic());
 		return f;
 	};
-	QFontMetrics fm(cfg.font);
+	QFontMetrics fm(font);
 	const int fh = fm.height(), eh = qRound(fh * cfg.emoteScale), space = fm.horizontalAdvance(' ');
-	const int inner = qMax(1, cfg.width - 2 * cfg.msgPad);
+	const int left = cfg.msgPad + cfg.accentWidth, inner = qMax(1, cfg.width - cfg.msgPad - left);
 	QVector<Item> items;
 	QVector<int> lineH{fh}, lineW{0};
 
@@ -498,21 +568,26 @@ void ChatWorker::layout(ChatMessage &m)
 
 	QVector<int> lineY{0};
 	for (int h : lineH)
-		lineY << lineY.last() + h;
-	m.cache = QImage(cfg.width, lineY.last() + 2 * cfg.msgPad, QImage::Format_ARGB32_Premultiplied);
+		lineY << lineY.last() + h + cfg.lineSpacing;
+	const int contentW = cfg.fitWidth ? *std::max_element(lineW.begin(), lineW.end()) : inner;
+	m.cache = QImage(contentW + left + cfg.msgPad, lineY.last() - cfg.lineSpacing + 2 * cfg.msgPad,
+			 QImage::Format_ARGB32_Premultiplied);
 	m.cache.fill(Qt::transparent);
 	m.anims.clear();
 
 	QPainter p(&m.cache);
 	p.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
-	QColor bg = m.kind == ChatMessage::Normal ? cfg.msgBg : cfg.highlight;
-	if (bg.alpha()) {
-		p.setPen(Qt::NoPen);
-		p.setBrush(bg);
-		p.drawRoundedRect(m.cache.rect(), cfg.radius, cfg.radius);
+	QColor bg = m.bg.isValid() ? m.bg : m.kind == ChatMessage::Normal ? cfg.msgBg : cfg.highlight;
+	QPainterPath shape;
+	shape.addRoundedRect(m.cache.rect(), cfg.radius, cfg.radius);
+	p.fillPath(shape, bg);
+	if (cfg.accentWidth > 0) {
+		p.setClipPath(shape);
+		p.fillRect(0, 0, cfg.accentWidth, m.cache.height(), m.accent);
+		p.setClipping(false);
 	}
 	for (const Item &it : items) {
-		int x = cfg.msgPad + it.x + (inner - lineW[it.line]) * cfg.align / 2;
+		int x = left + it.x + (contentW - lineW[it.line]) * cfg.align / 2;
 		int y = cfg.msgPad + lineY[it.line] + (lineH[it.line] - it.h) / 2;
 		if (it.img) {
 			if (it.img->frames.size() > 1)
@@ -575,7 +650,8 @@ void ChatWorker::compose()
 		}
 		if (fadeMs > 0 && age > fadeMs)
 			a *= qMax(0.0, 1.0 - double(age - fadeMs) / animMs);
-		const QPoint pos(qRound(dx), cfg.newestTop ? y : y - h);
+		const QPoint pos(qRound(dx) + (cfg.width - it->cache.width()) * cfg.align / 2,
+				 cfg.newestTop ? y : y - h);
 		y += cfg.newestTop ? h + cfg.spacing : -(h + cfg.spacing);
 		p.setOpacity(a);
 		p.drawImage(pos, it->cache);

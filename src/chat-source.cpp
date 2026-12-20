@@ -1,12 +1,16 @@
 #include "chat-worker.hpp"
+#include "style-editor.hpp"
 
 #include <obs-module.h>
+#include <QDir>
+#include <QFile>
 #include <QThread>
 #include <mutex>
 
 #define T(x) obs_module_text(x)
 
 struct ChatSource {
+	obs_source_t *src = nullptr;
 	QThread thread;
 	ChatWorker *worker = nullptr;
 	std::mutex mtx;
@@ -75,6 +79,14 @@ static void update(void *data, obs_data_t *s)
 	c.emoteScale = obs_data_get_double(s, "emote_scale");
 	c.badgeScale = obs_data_get_double(s, "badge_scale");
 	c.animMs = (int)obs_data_get_int(s, "anim_ms");
+	c.stacked = obs_data_get_int(s, "name_layout") == 1;
+	c.fitWidth = obs_data_get_bool(s, "fit_width");
+	c.timestamps = obs_data_get_bool(s, "timestamps");
+	c.timeFormat = obs_data_get_string(s, "time_format");
+	c.nameSuffix = obs_data_get_string(s, "name_suffix");
+	c.accentWidth = (int)obs_data_get_int(s, "accent_width");
+	c.lineSpacing = (int)obs_data_get_int(s, "line_spacing");
+	c.rules = parseRules(obs_data_get_string(s, "rules"));
 	c.test = obs_data_get_bool(s, "test_mode");
 	c.testMs = (int)(obs_data_get_double(s, "test_interval") * 1000);
 	for (const QString &u : QString(obs_data_get_string(s, "ignored_users")).split(',', Qt::SkipEmptyParts))
@@ -103,7 +115,9 @@ static void defaults(obs_data_t *s)
 	obs_data_set_default_int(s, "outline_size", 2);
 	obs_data_set_default_int(s, "max_messages", 50);
 	obs_data_set_default_int(s, "animation", 1);
-	obs_data_set_default_int(s, "preset", -1);
+	obs_data_set_default_string(s, "name_suffix", ":");
+	obs_data_set_default_string(s, "time_format", "HH:mm");
+	obs_data_set_default_string(s, "rules", "[]");
 	obs_data_set_default_double(s, "emote_scale", 1.5);
 	obs_data_set_default_double(s, "badge_scale", 1.0);
 	obs_data_set_default_int(s, "anim_ms", 300);
@@ -114,20 +128,25 @@ static void defaults(obs_data_t *s)
 		obs_data_set_default_bool(s, k, true);
 }
 
+// Built-in presets are tweaks on top of the current look; saved themes (files) replace it whole
 static bool presetPicked(obs_properties_t *, obs_property_t *, obs_data_t *s)
 {
-	long long p = obs_data_get_int(s, "preset");
-	if (p < 0 || p >= (long long)(sizeof(PRESETS) / sizeof(*PRESETS)))
+	QString p = obs_data_get_string(s, "preset");
+	if (p.isEmpty())
 		return false;
-	obs_data_t *d = obs_data_create_from_json(PRESETS[p][1]);
-	obs_data_apply(s, d);
-	obs_data_release(d);
-	obs_data_set_int(s, "preset", -1); // presets are one-shot, the user can keep tweaking
+	bool builtin = false;
+	for (auto &preset : PRESETS)
+		if (p == preset[0] && (builtin = true))
+			applyTheme(s, preset[1], false);
+	if (QFile f(p); !builtin && f.open(QIODevice::ReadOnly))
+		applyTheme(s, f.readAll(), true);
+	obs_data_set_string(s, "preset", ""); // one-shot, the user can keep tweaking
 	return true;
 }
 
-static obs_properties_t *properties(void *)
+static obs_properties_t *properties(void *data)
 {
+	auto *cs = static_cast<ChatSource *>(data);
 	auto addGroup = [](obs_properties_t *parent, const char *name) {
 		obs_properties_t *g = obs_properties_create();
 		obs_properties_add_group(parent, name, T(name), OBS_GROUP_NORMAL, g);
@@ -147,11 +166,39 @@ static obs_properties_t *properties(void *)
 	obs_properties_add_bool(p, "test_mode", T("TestMode"));
 	obs_properties_add_float_slider(p, "test_interval", T("TestInterval"), 0.1, 10.0, 0.1);
 	obs_property_t *preset =
-		obs_properties_add_list(p, "preset", T("Theme"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(preset, T("Theme.Pick"), -1);
-	for (int i = 0; i < (int)(sizeof(PRESETS) / sizeof(*PRESETS)); i++)
-		obs_property_list_add_int(preset, T(PRESETS[i][0]), i);
+		obs_properties_add_list(p, "preset", T("Theme"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(preset, T("Theme.Pick"), "");
+	for (auto &pr : PRESETS)
+		obs_property_list_add_string(preset, T(pr[0]), pr[0]);
+	QDir dir(themesDir());
+	for (const QFileInfo &f : dir.entryInfoList({"*.json"}, QDir::Files, QDir::Name))
+		obs_property_list_add_string(preset, f.completeBaseName().toUtf8(), f.absoluteFilePath().toUtf8());
 	obs_property_set_modified_callback(preset, presetPicked);
+
+	obs_properties_t *themes = addGroup(p, "Themes");
+	obs_properties_add_button2(
+		themes, "edit_rules", T("EditRules"),
+		[](obs_properties_t *, obs_property_t *, void *d) {
+			openStyleEditor(static_cast<ChatSource *>(d)->src);
+			return false;
+		},
+		cs);
+	obs_properties_add_button2(
+		themes, "save_theme", T("SaveTheme"),
+		[](obs_properties_t *, obs_property_t *, void *d) {
+			obs_data_t *s = obs_source_get_settings(static_cast<ChatSource *>(d)->src);
+			bool saved = saveTheme(s);
+			obs_data_release(s);
+			return saved;
+		},
+		cs);
+	obs_properties_add_button(themes, "import_theme", T("ImportTheme"),
+				  [](obs_properties_t *, obs_property_t *, void *) { return importTheme(); });
+	obs_properties_add_button(themes, "open_themes", T("OpenThemes"),
+				  [](obs_properties_t *, obs_property_t *, void *) {
+					  openThemesFolder();
+					  return false;
+				  });
 
 	obs_properties_t *look = addGroup(p, "Appearance");
 	obs_properties_add_int(look, "width", T("Width"), 50, 8192, 1);
@@ -173,6 +220,15 @@ static obs_properties_t *properties(void *)
 	list(look, "direction", {"Direction.Bottom", "Direction.Top"});
 	list(look, "align", {"Align.Left", "Align.Center", "Align.Right"});
 
+	obs_properties_t *layout = addGroup(p, "Layout");
+	list(layout, "name_layout", {"NameLayout.Inline", "NameLayout.Stacked"});
+	obs_properties_add_text(layout, "name_suffix", T("NameSuffix"), OBS_TEXT_DEFAULT);
+	obs_properties_add_bool(layout, "fit_width", T("FitWidth"));
+	obs_properties_add_int_slider(layout, "accent_width", T("AccentWidth"), 0, 20, 1);
+	obs_properties_add_int_slider(layout, "line_spacing", T("LineSpacing"), 0, 40, 1);
+	obs_properties_add_bool(layout, "timestamps", T("Timestamps"));
+	obs_properties_add_text(layout, "time_format", T("TimeFormat"), OBS_TEXT_DEFAULT);
+
 	obs_properties_t *behavior = addGroup(p, "Behavior");
 	obs_properties_add_int(behavior, "max_messages", T("MaxMessages"), 1, 500, 1);
 	obs_properties_add_int(behavior, "fade_seconds", T("FadeSeconds"), 0, 3600, 1);
@@ -193,9 +249,10 @@ static obs_properties_t *properties(void *)
 	return p;
 }
 
-static void *create(obs_data_t *settings, obs_source_t *)
+static void *create(obs_data_t *settings, obs_source_t *source)
 {
 	auto *cs = new ChatSource;
+	cs->src = source;
 	cs->worker = new ChatWorker([cs](const QImage &img) {
 		std::lock_guard<std::mutex> lock(cs->mtx);
 		cs->frame = img;
