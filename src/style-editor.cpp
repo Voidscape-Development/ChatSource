@@ -1,4 +1,5 @@
 #include "style-editor.hpp"
+#include "chat-worker.hpp"
 
 #include <obs-module.h>
 #include <algorithm>
@@ -8,6 +9,12 @@
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialog>
+#include <QMap>
+#include <QTabWidget>
+#include <QScrollArea>
+#include <QGroupBox>
+#include <QFontDialog>
+#include <QDoubleSpinBox>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
@@ -33,10 +40,6 @@
 
 // Settings that belong to the source, not to its look: never saved into or applied from a theme
 static const char *SKIP[] = {"channel", "test_mode", "test_interval", "preset", "ignored_users", "width", "height"};
-static const char *COLORS[][2] = {{"name_color", "Rule.NameColor"},
-				  {"text_color", "Rule.TextColor"},
-				  {"bg_color", "Rule.Background"},
-				  {"accent_color", "Rule.Accent"}};
 static const char *MATCHES[][2] = {{"Match.Everyone", ""},
 				   {"Match.Badge", "moderator, vip, subscriber"},
 				   {"Match.User", "username, another_user"},
@@ -45,13 +48,44 @@ static const char *MATCHES[][2] = {{"Match.Everyone", ""},
 				   {"Match.Regex", "https?://\\S+"}};
 static const char *TEMPLATES[][2] = {
 	{"Template.Blank", R"({"match":0})"},
-	{"Template.Broadcaster", R"({"match":1,"value":"broadcaster","accent_color":"#ffe91916","bold":true})"},
-	{"Template.Mods", R"({"match":1,"value":"moderator","accent_color":"#ff00ad03"})"},
-	{"Template.VIPs", R"({"match":1,"value":"vip","accent_color":"#ffe005b9"})"},
-	{"Template.Subs", R"({"match":1,"value":"subscriber, founder","accent_color":"#ff8205b4"})"},
-	{"Template.First", R"({"match":4,"value":"first","bg_color":"#6000a0ff"})"},
+	{"Template.Broadcaster",
+	 R"({"match":1,"value":"broadcaster","style":{"name_pill":"#ffe91916","name_color":"#ffffffff"}})"},
+	{"Template.Mods", R"({"match":1,"value":"moderator","style":{"accent_color":"#ff00ad03","accent_width":4}})"},
+	{"Template.VIPs", R"({"match":1,"value":"vip","style":{"accent_color":"#ffe005b9","accent_width":4}})"},
+	{"Template.Subs", R"({"match":1,"value":"subscriber, founder","style":{"name_upper":true}})"},
+	{"Template.First",
+	 R"({"match":4,"value":"first","style":{"msg_border_width":2,"msg_border_color":"#ff00a0ff"}})"},
 	{"Template.Links", R"({"match":5,"value":"https?://\\S+","hide":true})"},
 };
+
+QJsonObject settingsJson(obs_data_t *s)
+{
+	QJsonObject o;
+	for (obs_data_item_t *it = obs_data_first(s); it; obs_data_item_next(&it)) {
+		const char *k = obs_data_item_get_name(it);
+		switch (obs_data_item_gettype(it)) {
+		case OBS_DATA_STRING:
+			o[k] = obs_data_item_get_string(it);
+			break;
+		case OBS_DATA_BOOLEAN:
+			o[k] = obs_data_item_get_bool(it);
+			break;
+		case OBS_DATA_NUMBER:
+			o[k] = obs_data_item_numtype(it) == OBS_DATA_NUM_INT ? (double)obs_data_item_get_int(it)
+									     : obs_data_item_get_double(it);
+			break;
+		case OBS_DATA_OBJECT: {
+			obs_data_t *d = obs_data_item_get_obj(it);
+			o[k] = QJsonDocument::fromJson(obs_data_get_json(d)).object();
+			obs_data_release(d);
+			break;
+		}
+		default:
+			break;
+		}
+	}
+	return o;
+}
 
 QString themesDir()
 {
@@ -111,34 +145,170 @@ void openThemesFolder()
 	QDesktopServices::openUrl(QUrl::fromLocalFile(themesDir()));
 }
 
-/* ------------------------------------------------------- rule editor ---- */
+/* ------------------------------------------------------------ editor ---- */
 
-static void setRules(obs_source_t *src, const QJsonArray &rules, bool test)
+// One editable style property: an override/"set" checkbox plus a typed value widget
+struct Field {
+	const StyleProp *p;
+	QCheckBox *on;
+	QWidget *w;
+	std::function<void(const QJsonValue &)> set;
+	std::function<QJsonValue()> get;
+};
+
+static void paintColor(QPushButton *b, const QColor &c)
 {
-	obs_data_t *d = obs_data_create();
-	obs_data_set_string(d, "rules", QJsonDocument(rules).toJson(QJsonDocument::Compact).constData());
-	obs_data_set_bool(d, "test_mode", test);
-	obs_source_update(src, d);
-	obs_data_release(d);
+	b->setText(c.name(QColor::HexArgb));
+	b->setStyleSheet(QString("background-color: rgba(%1,%2,%3,%4); color: %5")
+				 .arg(c.red())
+				 .arg(c.green())
+				 .arg(c.blue())
+				 .arg(c.alpha())
+				 .arg(c.lightness() > 128 || c.alpha() < 100 ? "black" : "white"));
+}
+
+static Field makeField(const StyleProp &p, QDialog *dlg, std::function<void()> changed)
+{
+	Field f{&p, new QCheckBox, nullptr, {}, {}};
+	std::visit(
+		[&](auto m) {
+			using T = std::decay_t<decltype(std::declval<ChatStyle>().*m)>;
+			if constexpr (std::is_same_v<T, QColor>) {
+				auto *b = new QPushButton;
+				f.w = b;
+				f.set = [b](const QJsonValue &v) {
+					QColor c = v.isNull() ? QColor(Qt::white) : jsonColor(v);
+					b->setProperty("c", c);
+					paintColor(b, c);
+				};
+				f.get = [b] {
+					return obsColor(b->property("c").value<QColor>());
+				};
+				QObject::connect(b, &QPushButton::clicked, [b, dlg, changed] {
+					QColor c = QColorDialog::getColor(b->property("c").value<QColor>(), dlg, {},
+									  QColorDialog::ShowAlphaChannel);
+					if (c.isValid()) {
+						b->setProperty("c", c);
+						paintColor(b, c);
+						changed();
+					}
+				});
+			} else if constexpr (std::is_same_v<T, QFont>) {
+				auto *b = new QPushButton;
+				f.w = b;
+				f.set = [b](const QJsonValue &v) {
+					QFont fn = jsonFont(v);
+					b->setProperty("f", fn);
+					b->setText(QString("%1 %2px%3")
+							   .arg(fn.family())
+							   .arg(fn.pixelSize())
+							   .arg(fn.bold() ? " Bold" : ""));
+				};
+				f.get = [b] {
+					QFont fn = b->property("f").value<QFont>();
+					return QJsonObject{{"face", fn.family()},
+							   {"size", fn.pixelSize()},
+							   {"flags", (fn.bold() ? 1 : 0) | (fn.italic() ? 2 : 0)}};
+				};
+				QObject::connect(b, &QPushButton::clicked, [b, f, dlg, changed] {
+					QFont cur = b->property("f").value<QFont>();
+					cur.setPointSize(cur.pixelSize());
+					bool ok = false;
+					QFont fn = QFontDialog::getFont(&ok, cur, dlg);
+					if (!ok)
+						return;
+					fn.setPixelSize(fn.pointSize());
+					b->setProperty("f", fn);
+					f.set(f.get());
+					changed();
+				});
+			} else if constexpr (std::is_same_v<T, QString>) {
+				auto *e = new QLineEdit;
+				f.w = e;
+				f.set = [e](const QJsonValue &v) {
+					e->setText(v.toString());
+				};
+				f.get = [e] {
+					return QJsonValue(e->text());
+				};
+				QObject::connect(e, &QLineEdit::textEdited, changed);
+			} else if constexpr (std::is_same_v<T, bool>) {
+				auto *c = new QCheckBox;
+				f.w = c;
+				f.set = [c](const QJsonValue &v) {
+					c->setChecked(v.toBool());
+				};
+				f.get = [c] {
+					return QJsonValue(c->isChecked());
+				};
+				QObject::connect(c, &QCheckBox::toggled, changed);
+			} else if constexpr (std::is_same_v<T, double>) {
+				auto *d = new QDoubleSpinBox;
+				d->setRange(p.min, p.max);
+				d->setSingleStep(0.05);
+				f.w = d;
+				f.set = [d](const QJsonValue &v) {
+					d->setValue(v.toDouble());
+				};
+				f.get = [d] {
+					return QJsonValue(d->value());
+				};
+				QObject::connect(d, &QDoubleSpinBox::valueChanged, changed);
+			} else if (p.items) {
+				auto *c = new QComboBox;
+				for (const QString &i : QString(p.items).split('|'))
+					c->addItem(T(i.toUtf8()));
+				f.w = c;
+				f.set = [c](const QJsonValue &v) {
+					c->setCurrentIndex(v.toInt());
+				};
+				f.get = [c] {
+					return QJsonValue(c->currentIndex());
+				};
+				QObject::connect(c, &QComboBox::currentIndexChanged, changed);
+			} else {
+				auto *sp = new QSpinBox;
+				sp->setRange(int(p.min), int(p.max));
+				f.w = sp;
+				f.set = [sp](const QJsonValue &v) {
+					sp->setValue(v.toInt());
+				};
+				f.get = [sp] {
+					return QJsonValue(sp->value());
+				};
+				QObject::connect(sp, &QSpinBox::valueChanged, changed);
+			}
+		},
+		p.member);
+	return f;
 }
 
 void openStyleEditor(obs_source_t *src, std::function<QImage()> grab)
 {
-	obs_data_t *s = obs_source_get_settings(src);
-	const QJsonArray original = QJsonDocument::fromJson(obs_data_get_string(s, "rules")).array();
-	const bool originalTest = obs_data_get_bool(s, "test_mode");
-	obs_data_release(s);
-	QJsonArray rules = original;
+	obs_data_t *settings = obs_source_get_settings(src);
+	const QByteArray original = obs_data_get_json(settings); // user values only, for Cancel
+	QJsonObject base = settingsJson(settings);
+	QJsonArray rules = QJsonDocument::fromJson(base["rules"].toString().toUtf8()).array();
+	const bool originalTest = base["test_mode"].toBool();
+	auto commit = [&](const QJsonObject &set, const QStringList &unset = {}) {
+		for (const QString &k : unset)
+			obs_data_unset_user_value(settings, k.toUtf8());
+		obs_data_t *d = obs_data_create_from_json(QJsonDocument(set).toJson());
+		obs_data_apply(settings, d);
+		obs_data_release(d);
+		obs_source_update(src, nullptr); // live preview in OBS while editing
+	};
 
 	QDialog dlg(QApplication::activeWindow());
 	dlg.setWindowTitle(T("StyleRules"));
-	dlg.resize(1000, 520);
+	dlg.resize(1150, 640);
 	auto *test = new QCheckBox(T("Preview.Test"));
 	test->setChecked(originalTest);
-	auto push = [&] {
-		setRules(src, rules, test->isChecked());
+	auto pushRules = [&] {
+		commit({{"rules", QString(QJsonDocument(rules).toJson(QJsonDocument::Compact))},
+			{"test_mode", test->isChecked()}});
 	};
-	QObject::connect(test, &QCheckBox::toggled, push);
+	QObject::connect(test, &QCheckBox::toggled, pushRules);
 
 	// Preview: the source's own latest frame, scaled to fit, refreshed at ~30 fps
 	auto *preview = new QLabel;
@@ -162,127 +332,139 @@ void openStyleEditor(obs_source_t *src, std::function<QImage()> grab)
 		preview->setPixmap(pm);
 	});
 	timer->start(33);
-	auto *list = new QListWidget;
-	auto *panel = new QWidget;
-	auto *form = new QFormLayout(panel);
+
+	// Rule match settings (hidden on the Base Style page)
+	auto *ruleBox = new QGroupBox(T("Rule.Section"));
+	auto *ruleForm = new QFormLayout(ruleBox);
 	auto *label = new QLineEdit;
 	auto *enabled = new QCheckBox;
 	auto *match = new QComboBox;
 	auto *value = new QLineEdit;
-	auto *bold = new QCheckBox;
 	auto *hide = new QCheckBox;
-	auto *scale = new QSpinBox;
-	scale->setRange(25, 400);
-	scale->setSuffix("%");
 	for (auto &m : MATCHES)
 		match->addItem(T(m[0]));
-	form->addRow(T("Rule.Label"), label);
-	form->addRow(T("Rule.Enabled"), enabled);
-	form->addRow(T("Rule.Match"), match);
-	form->addRow(T("Rule.Value"), value);
-	struct ColorField {
-		QCheckBox *on;
-		QPushButton *btn;
-		QColor c;
-	} colors[4];
-	for (int i = 0; i < 4; i++) {
-		colors[i] = {new QCheckBox, new QPushButton, Qt::white};
-		auto *row = new QHBoxLayout;
-		row->addWidget(colors[i].on);
-		row->addWidget(colors[i].btn, 1);
-		form->addRow(T(COLORS[i][1]), row);
-	}
-	form->addRow(T("Rule.Bold"), bold);
-	form->addRow(T("Rule.Scale"), scale);
-	form->addRow(T("Rule.Hide"), hide);
+	ruleForm->addRow(T("Rule.Label"), label);
+	ruleForm->addRow(T("Rule.Enabled"), enabled);
+	ruleForm->addRow(T("Rule.Match"), match);
+	ruleForm->addRow(T("Rule.Value"), value);
+	ruleForm->addRow(T("Rule.Hide"), hide);
 
+	auto *list = new QListWidget;
+	auto *tabs = new QTabWidget;
+	std::vector<Field> fields;
+	fields.reserve(STYLE_PROPS.size());
+	QMap<QString, QFormLayout *> groups;
 	bool loading = false;
+	auto page = [&] {
+		return list->currentRow();
+	}; // 0 = base style, n = rules[n - 1]
 	auto title = [](const QJsonObject &r) {
 		QString l = r["label"].toString();
 		return (l.isEmpty() ? T(MATCHES[qBound(0, r["match"].toInt(), 5)][0]) + ' ' + r["value"].toString()
 				    : l) +
 		       (r["enabled"].toBool(true) ? "" : " (" + T("Rule.Off") + ")");
 	};
-	auto paint = [](ColorField &f) {
-		f.btn->setEnabled(f.on->isChecked());
-		f.btn->setText(f.c.name(QColor::HexArgb));
-		f.btn->setStyleSheet(QString("background-color: rgba(%1,%2,%3,%4); color: %5")
-					     .arg(f.c.red())
-					     .arg(f.c.green())
-					     .arg(f.c.blue())
-					     .arg(f.c.alpha())
-					     .arg(f.c.lightness() > 128 ? "black" : "white"));
+	auto storeField = [&](Field &f) {
+		if (loading || page() < 0)
+			return;
+		const bool on = f.on->isHidden() || f.on->isChecked();
+		f.w->setEnabled(on);
+		if (page() == 0) {
+			if (on)
+				base[f.p->key] = f.get();
+			else
+				base.remove(f.p->key);
+			on ? commit({{f.p->key, f.get()}}) : commit({}, {f.p->key});
+			return;
+		}
+		QJsonObject r = rules[page() - 1].toObject(), st = r["style"].toObject();
+		if (on)
+			st[f.p->key] = f.get();
+		else
+			st.remove(f.p->key);
+		r["style"] = st;
+		rules[page() - 1] = r;
+		pushRules();
 	};
-	auto refresh = [&](int row) {
-		list->clear();
-		for (const QJsonValue r : rules)
-			list->addItem(title(r.toObject()));
-		list->setCurrentRow(qMin(row, (int)rules.size() - 1));
-		panel->setEnabled(!rules.isEmpty());
-	};
+	for (const StyleProp &p : STYLE_PROPS) {
+		if (!groups.contains(p.group)) {
+			auto *w = new QWidget;
+			groups[p.group] = new QFormLayout(w);
+			auto *scroll = new QScrollArea;
+			scroll->setWidgetResizable(true);
+			scroll->setWidget(w);
+			tabs->addTab(scroll, T(p.group));
+		}
+		Field &f = fields.emplace_back(); // stable address: reserved above
+		f = makeField(p, &dlg, [&storeField, &f] { storeField(f); });
+		QObject::connect(f.on, &QCheckBox::toggled, [&storeField, &f] { storeField(f); });
+		auto *row = new QHBoxLayout;
+		row->addWidget(f.on);
+		row->addWidget(f.w, 1);
+		groups[p.group]->addRow(T(p.label), row);
+	}
+
 	auto load = [&] {
-		int row = list->currentRow();
-		if (row < 0)
+		const int pg = page();
+		if (pg < 0)
 			return;
 		loading = true;
-		QJsonObject r = rules[row].toObject();
+		const bool isBase = pg == 0;
+		ruleBox->setVisible(!isBase);
+		tabs->setTabVisible(tabs->count() - 1, isBase); // canvas properties are global only
+		QJsonObject r = isBase ? QJsonObject() : rules[pg - 1].toObject(),
+			    st = isBase ? base : r["style"].toObject();
+		for (Field &f : fields) {
+			const QString k = f.p->key;
+			const bool optional = !isBase || f.p->def.isNull(), has = st.contains(k);
+			f.on->setVisible(optional);
+			f.on->setChecked(has);
+			f.on->setToolTip(T(isBase ? "Field.Set" : "Field.Override"));
+			f.w->setEnabled(has || !optional);
+			// unset rule fields show the inherited base value; a font falls back to the message font
+			QJsonValue v = has ? st[k] : base.contains(k) ? base[k] : f.p->def;
+			f.set(v.isNull() && k == "name_font" ? base["font"] : v);
+		}
 		label->setText(r["label"].toString());
 		enabled->setChecked(r["enabled"].toBool(true));
 		match->setCurrentIndex(qBound(0, r["match"].toInt(), 5));
 		value->setText(r["value"].toString());
 		value->setPlaceholderText(MATCHES[match->currentIndex()][1]);
 		value->setEnabled(match->currentIndex() != 0);
-		for (int i = 0; i < 4; i++) {
-			QColor c(r[COLORS[i][0]].toString());
-			colors[i].on->setChecked(c.isValid());
-			colors[i].c = c.isValid() ? c : colors[i].c;
-			paint(colors[i]);
-		}
-		bold->setChecked(r["bold"].toBool());
 		hide->setChecked(r["hide"].toBool());
-		scale->setValue(r["scale"].toInt(100));
 		loading = false;
 	};
-	auto store = [&] {
-		int row = list->currentRow();
-		if (loading || row < 0)
+	auto storeRule = [&] {
+		if (loading || page() < 1)
 			return;
-		QJsonObject r{{"label", label->text()},         {"enabled", enabled->isChecked()},
-			      {"match", match->currentIndex()}, {"value", value->text()},
-			      {"bold", bold->isChecked()},      {"hide", hide->isChecked()},
-			      {"scale", scale->value()}};
-		for (int i = 0; i < 4; i++)
-			r[COLORS[i][0]] = colors[i].on->isChecked() ? colors[i].c.name(QColor::HexArgb) : "";
-		rules[row] = r;
-		list->item(row)->setText(title(r));
-		push(); // live preview in OBS while editing
+		QJsonObject r = rules[page() - 1].toObject();
+		r["label"] = label->text();
+		r["enabled"] = enabled->isChecked();
+		r["match"] = match->currentIndex();
+		r["value"] = value->text();
+		r["hide"] = hide->isChecked();
+		rules[page() - 1] = r;
+		list->item(page())->setText(title(r));
+		pushRules();
+	};
+	auto refresh = [&](int row) {
+		list->clear();
+		list->addItem(T("BaseStyle"));
+		for (const QJsonValue r : rules)
+			list->addItem(title(r.toObject()));
+		list->setCurrentRow(qBound(0, row, (int)rules.size()));
 	};
 
 	QObject::connect(list, &QListWidget::currentRowChanged, load);
-	QObject::connect(label, &QLineEdit::textEdited, store);
-	QObject::connect(value, &QLineEdit::textEdited, store);
-	QObject::connect(scale, &QSpinBox::valueChanged, store);
-	for (QCheckBox *c : {enabled, bold, hide})
-		QObject::connect(c, &QCheckBox::toggled, store);
+	QObject::connect(label, &QLineEdit::textEdited, storeRule);
+	QObject::connect(value, &QLineEdit::textEdited, storeRule);
+	for (QCheckBox *c : {enabled, hide})
+		QObject::connect(c, &QCheckBox::toggled, storeRule);
 	QObject::connect(match, &QComboBox::currentIndexChanged, [&](int i) {
 		value->setPlaceholderText(MATCHES[i][1]);
 		value->setEnabled(i != 0);
-		store();
+		storeRule();
 	});
-	for (auto &f : colors) {
-		QObject::connect(f.on, &QCheckBox::toggled, [&] {
-			paint(f);
-			store();
-		});
-		QObject::connect(f.btn, &QPushButton::clicked, [&] {
-			QColor c = QColorDialog::getColor(f.c, &dlg, {}, QColorDialog::ShowAlphaChannel);
-			if (!c.isValid())
-				return;
-			f.c = c;
-			paint(f);
-			store();
-		});
-	}
 
 	auto *add = new QToolButton;
 	add->setText(T("Rule.Add"));
@@ -293,8 +475,8 @@ void openStyleEditor(obs_source_t *src, std::function<QImage()> grab)
 			QJsonObject r = QJsonDocument::fromJson(json).object();
 			r["label"] = T(name);
 			rules.append(r);
-			refresh(rules.size() - 1);
-			push();
+			refresh(rules.size());
+			pushRules();
 		});
 	add->setMenu(menu);
 	auto button = [](const QString &text, auto fn) {
@@ -303,36 +485,54 @@ void openStyleEditor(obs_source_t *src, std::function<QImage()> grab)
 		return b;
 	};
 	auto move = [&](int d) {
-		int a = list->currentRow(), b = a + d;
+		int a = page() - 1, b = a + d;
 		if (a < 0 || b < 0 || b >= rules.size())
 			return;
 		QJsonValue tmp = rules[a];
 		rules[a] = rules[b];
 		rules[b] = tmp;
-		refresh(b);
-		push();
+		refresh(b + 1);
+		pushRules();
 	};
 	auto *tools = new QHBoxLayout;
 	tools->addWidget(add);
 	tools->addWidget(button(T("Rule.Remove"), [&] {
-		if (int row = list->currentRow(); row >= 0) {
-			rules.removeAt(row);
-			refresh(row);
-			push();
+		if (page() > 0) {
+			rules.removeAt(page() - 1);
+			refresh(page());
+			pushRules();
 		}
 	}));
 	tools->addWidget(button(T("Rule.Up"), [&] { move(-1); }));
 	tools->addWidget(button(T("Rule.Down"), [&] { move(1); }));
+	tools->addWidget(button(T("Rule.Reset"), [&] {
+		if (page() == 0) { // back to defaults for every style property
+			QStringList keys;
+			for (const StyleProp &p : STYLE_PROPS)
+				keys << p.key;
+			commit({}, keys);
+			base = settingsJson(settings);
+		} else if (page() > 0) {
+			QJsonObject r = rules[page() - 1].toObject();
+			r.remove("style");
+			rules[page() - 1] = r;
+			pushRules();
+		}
+		load();
+	}));
 
 	auto *leftCol = new QVBoxLayout;
 	leftCol->addWidget(list);
 	leftCol->addLayout(tools);
-	auto *body = new QHBoxLayout;
-	body->addLayout(leftCol, 2);
-	body->addWidget(panel, 3);
+	auto *midCol = new QVBoxLayout;
+	midCol->addWidget(ruleBox);
+	midCol->addWidget(tabs, 1);
 	auto *previewCol = new QVBoxLayout;
 	previewCol->addWidget(preview, 1);
 	previewCol->addWidget(test);
+	auto *body = new QHBoxLayout;
+	body->addLayout(leftCol, 2);
+	body->addLayout(midCol, 4);
 	body->addLayout(previewCol, 3);
 	auto *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
 	QObject::connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
@@ -341,12 +541,16 @@ void openStyleEditor(obs_source_t *src, std::function<QImage()> grab)
 	auto *hint = new QLabel(T("StyleRules.Hint"));
 	hint->setWordWrap(true);
 	root->addWidget(hint);
-	root->addLayout(body);
+	root->addLayout(body, 1);
 	root->addWidget(box);
 
 	refresh(0);
-	load();
-	if (dlg.exec() != QDialog::Accepted)
-		rules = original;
-	setRules(src, rules, originalTest); // test messages are only for previewing
+	if (dlg.exec() != QDialog::Accepted) { // put back exactly what was there
+		QStringList keys;
+		for (obs_data_item_t *it = obs_data_first(settings); it; obs_data_item_next(&it))
+			keys << obs_data_item_get_name(it);
+		commit(QJsonDocument::fromJson(original).object(), keys);
+	}
+	commit({{"test_mode", originalTest}}); // test messages are only for previewing
+	obs_data_release(settings);
 }

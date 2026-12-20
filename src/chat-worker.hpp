@@ -4,42 +4,67 @@
 #include <QFont>
 #include <QHash>
 #include <QImage>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QObject>
 #include <QRegularExpression>
 #include <QStringList>
 #include <deque>
 #include <functional>
 #include <memory>
+#include <variant>
 
 class QSslSocket;
 class QNetworkAccessManager;
 class QJsonDocument;
 class QTimer;
 
-// A style rule: messages matching it get its overrides; later rules win
+// Every look property. Rules may override any of them except canvas ones (see STYLE_PROPS)
+struct ChatStyle {
+	QFont font, nameFont;
+	QColor text, outline, shadow, name, namePill, bg, bg2, highlight, border, boxShadow, accent, canvas;
+	bool bold{}, outlineOn{}, shadowOn{}, userColors{}, nameUpper{}, badges{}, timestamps{}, gradient{}, fitWidth{},
+		hasNameFont{};
+	int letterSpacing{}, scale{}, lineSpacing{}, outlineSize{}, shadowX{}, shadowY{}, shadowBlur{}, nameMinLight{},
+		nameLayout{}, gradientAngle{}, borderWidth{}, radius{}, padding{}, margin{}, boxBlur{}, accentWidth{},
+		accentSide{}, opacity{}, align{}, direction{}, spacing{}, edgeFade{}, anim{}, animMs{}, exitAnim{};
+	double emoteScale{}, badgeScale{};
+	QString nameSuffix, timeFormat;
+	ChatStyle();
+	void read(const QJsonObject &o); // applies only the keys present
+};
+
+using StyleMember = std::variant<QColor ChatStyle::*, QFont ChatStyle::*, QString ChatStyle::*, bool ChatStyle::*,
+				 int ChatStyle::*, double ChatStyle::*>;
+struct StyleProp {
+	const char *key, *label, *group;
+	StyleMember member;
+	QJsonValue def; // null = optional, unset by default
+	double min = 0, max = 0;
+	const char *items = nullptr; // "|"-separated locale keys: an int member shown as a list
+};
+extern const QVector<StyleProp> STYLE_PROPS;
+extern const char *CANVAS_GROUP;
+QColor jsonColor(const QJsonValue &v); // OBS 0xAABBGGRR number or "#AARRGGBB"
+QFont jsonFont(const QJsonValue &v);
+QJsonValue obsColor(const QColor &c);
+
 struct ChatRule {
 	enum Match { Everyone, Badge, User, Keyword, Type, Regex } match = Everyone;
 	QStringList values;
 	QRegularExpression re;
-	QColor name, text, bg, accent; // invalid = unchanged
-	bool bold = false, hide = false;
-	int scale = 100;
+	bool hide = false;
+	QJsonObject style;
 };
 QVector<ChatRule> parseRules(const QString &json);
 
 struct ChatConfig {
 	QString channel;
-	QFont font;
-	QColor text, bg, msgBg, outline, shadow, highlight;
-	bool userColors = true, outlineOn = true, shadowOn = false, badges = true, bttv = true, ffz = true, stv = true,
-	     hideCommands = true, alerts = true, replies = true, newestTop = false, test = false, stacked = false,
-	     fitWidth = false, timestamps = false;
-	int width = 400, height = 600, radius = 0, msgPad = 4, spacing = 4, outlineSize = 2, maxMsgs = 50, fadeSec = 0,
-	    anim = 1, align = 0, animMs = 300, testMs = 2000, accentWidth = 0, lineSpacing = 0;
-	double emoteScale = 1.5, badgeScale = 1.0;
+	bool bttv = true, ffz = true, stv = true, hideCommands = true, alerts = true, replies = true, test = false;
+	int width = 400, height = 600, maxMsgs = 50, fadeSec = 0, testMs = 2000;
 	QStringList ignored;
-	QString nameSuffix = ":", timeFormat = "HH:mm";
 	QVector<ChatRule> rules;
+	ChatStyle style;
 };
 
 struct ChatImage {
@@ -53,17 +78,18 @@ struct ChatToken {
 	enum Type { Text, Image, Break } type = Text;
 	QString text; // word, or image URL
 	QColor color;
-	bool bold = false, italic = false, zeroWidth = false, badge = false;
+	bool bold = false, italic = false, zeroWidth = false, badge = false, name = false;
 };
 
 struct ChatMessage {
 	enum Kind { Normal, Highlight, Alert } kind = Normal;
-	QString id, userId;
+	QString id, userId, raw; // raw IRC line, kept to rebuild the message when the style changes
 	QVector<ChatToken> tokens;
 	qint64 born = 0;
-	QColor bg, accent; // per-message overrides from rules
-	double scale = 1.0;
-	QImage cache;
+	ChatStyle st; // base style plus matching rules
+	QColor accent;
+	QImage cache; // the box plus `ext` pixels on every side for its shadow
+	int ext = 0, boxW = 0, boxH = 0;
 	struct Anim {
 		QRect rect;
 		std::shared_ptr<ChatImage> img;
@@ -89,7 +115,7 @@ private:
 	void init();
 	void openSocket();
 	void handle(const QString &line);
-	void addChat(const IrcMessage &m, bool alert);
+	void addChat(const IrcMessage &m, bool alert, qint64 born = 0);
 	void addWords(QVector<ChatToken> &out, const QString &text, const QColor &c, bool bold, bool italic,
 		      const QString &emotesTag = {}, const QString &skipWord = {});
 	void fakeChat();
