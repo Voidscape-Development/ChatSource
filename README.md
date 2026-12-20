@@ -9,9 +9,15 @@ An OBS Studio plugin that adds a **Chat** source: Twitch chat rendered natively 
 - **Badges**: broadcaster, moderator, VIP, subscriber, bits and every other Twitch badge, plus FFZ custom moderator and VIP badges.
 - **Chat events**: `/me` actions, highlighted messages, reply context, and sub, resub, gift and raid alerts.
 - **Moderation sync**: deleted messages, timeouts, bans and chat clears are removed live.
-- **Customization**: font, colors, Twitch name colors, background, message bubbles, corner radius, padding, spacing, outline, shadow, emote and badge scale, alignment, newest-at-top or newest-at-bottom, max messages, fade-out, and fade or slide entry animations with adjustable duration. You can also hide `!commands` and ignore bots or users.
+- **Customization**: the OBS properties panel covers the basics. The **Style Editor** (Themes & Style Rules > Open Style Editor) exposes every look property in four tabs:
+  - **Text**: font, color, bold, size, letter and line spacing, outline, and a shadow with offset and blur.
+  - **Names & Badges**: a separate name font, Twitch or fixed name colors, a minimum brightness for dark names, uppercase names, a background pill, inline or stacked placement, the text after the name, badges, and timestamps.
+  - **Message Box**: background or gradient (any angle), highlight color, border, corner radius, padding, side margin, a blurred drop shadow, an accent bar on any side, opacity, fit-to-text width and alignment.
+  - **Canvas & Animation**: background, direction, spacing, fading out the oldest edge, entry animations (fade, slide, slide up, pop) with duration, and fade or slide exit animations. You can also hide `!commands` and ignore bots or users from the panel.
 - **Test mode**: generates fake chat (badges, emotes, `/me`, replies, highlights and sub alerts) so you can style the source without a live channel.
-- **Theme presets**: Default, Bubble, Minimal and Compact. A theme is a starting point you can keep tweaking.
+- **Layout**: inline or stacked names (name above the message), custom text after the name, message backgrounds that fit the text, accent bars, extra line spacing and timestamps with a custom format.
+- **Style rules**: in the same editor, rules match everyone, badges (`moderator, vip`), usernames, keywords, message types (`highlight, alert, action, reply, first`) or a regex. A rule can override any message style property or hide the message. Rules apply top to bottom, with lower rules winning. A preview panel shows every change live, including on messages already on screen, and can turn on test messages. Templates cover broadcaster, mods, VIPs, subs, first-time chatters and hiding links.
+- **Themes**: built-in presets (Default, Bubble, Minimal, Compact) tweak the current look. You can also save the whole look, rules included, as a theme, import theme files from others, and open the themes folder. Saved themes appear in the theme list.
 
 ## How it works
 
@@ -43,7 +49,8 @@ On Windows and macOS, use the CMake presets (`cmake --preset windows-x64` / `cma
 ## Source layout
 
 - `src/chat-source.cpp`: OBS source registration, settings UI, theme presets and texture upload
-- `src/chat-worker.cpp`: IRC client, emote and badge providers, image decoding, layout and compositing
+- `src/chat-worker.cpp`: IRC client, emote and badge providers, style rules, image decoding, layout and compositing
+- `src/style-editor.cpp`: Style Editor dialog (built from the style schema in `chat-worker.cpp`) and theme file handling (Qt Widgets)
 - `data/locale/en-US.ini`: UI strings
 
 ## License

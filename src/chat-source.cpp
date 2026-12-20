@@ -1,12 +1,17 @@
 #include "chat-worker.hpp"
+#include "style-editor.hpp"
 
 #include <obs-module.h>
+#include <QDir>
+#include <QFile>
+#include <QJsonDocument>
 #include <QThread>
 #include <mutex>
 
 #define T(x) obs_module_text(x)
 
 struct ChatSource {
+	obs_source_t *src = nullptr;
 	QThread thread;
 	ChatWorker *worker = nullptr;
 	std::mutex mtx;
@@ -28,57 +33,28 @@ static const char *PRESETS[][2] = {
 		"outline_size":1,"shadow":false,"show_badges":true,"emote_scale":1.0})"},
 };
 
-static QColor color(obs_data_t *s, const char *key)
-{
-	auto c = (uint32_t)obs_data_get_int(s, key); // OBS stores 0xAABBGGRR
-	return QColor(c & 0xff, (c >> 8) & 0xff, (c >> 16) & 0xff, c >> 24);
-}
-
 static void update(void *data, obs_data_t *s)
 {
 	auto *cs = static_cast<ChatSource *>(data);
+	const QJsonObject j = settingsJson(s);
 	ChatConfig c;
-	c.channel = QString(obs_data_get_string(s, "channel")).trimmed().toLower().remove('#');
-	obs_data_t *f = obs_data_get_obj(s, "font");
-	c.font = QFont(obs_data_get_string(f, "face"));
-	c.font.setPixelSize(qMax(6, (int)obs_data_get_int(f, "size")));
-	c.font.setBold(obs_data_get_int(f, "flags") & OBS_FONT_BOLD);
-	c.font.setItalic(obs_data_get_int(f, "flags") & OBS_FONT_ITALIC);
-	obs_data_release(f);
-	c.text = color(s, "text_color");
-	c.bg = color(s, "bg_color");
-	c.msgBg = color(s, "msg_bg_color");
-	c.outline = color(s, "outline_color");
-	c.shadow = color(s, "shadow_color");
-	c.highlight = color(s, "highlight_color");
-	c.userColors = obs_data_get_bool(s, "user_colors");
-	c.outlineOn = obs_data_get_bool(s, "outline");
-	c.shadowOn = obs_data_get_bool(s, "shadow");
-	c.badges = obs_data_get_bool(s, "show_badges");
-	c.bttv = obs_data_get_bool(s, "bttv");
-	c.ffz = obs_data_get_bool(s, "ffz");
-	c.stv = obs_data_get_bool(s, "seventv");
-	c.hideCommands = obs_data_get_bool(s, "hide_commands");
-	c.alerts = obs_data_get_bool(s, "show_alerts");
-	c.replies = obs_data_get_bool(s, "show_replies");
-	c.newestTop = obs_data_get_int(s, "direction") == 1;
-	c.width = (int)obs_data_get_int(s, "width");
-	c.height = (int)obs_data_get_int(s, "height");
-	c.radius = (int)obs_data_get_int(s, "msg_radius");
-	c.msgPad = (int)obs_data_get_int(s, "msg_padding");
-	c.spacing = (int)obs_data_get_int(s, "msg_spacing");
-	c.outlineSize = (int)obs_data_get_int(s, "outline_size");
-	c.maxMsgs = (int)obs_data_get_int(s, "max_messages");
-	c.fadeSec = (int)obs_data_get_int(s, "fade_seconds");
-	c.anim = (int)obs_data_get_int(s, "animation");
-	c.align = (int)obs_data_get_int(s, "align");
-	c.emoteScale = obs_data_get_double(s, "emote_scale");
-	c.badgeScale = obs_data_get_double(s, "badge_scale");
-	c.animMs = (int)obs_data_get_int(s, "anim_ms");
-	c.test = obs_data_get_bool(s, "test_mode");
-	c.testMs = (int)(obs_data_get_double(s, "test_interval") * 1000);
-	for (const QString &u : QString(obs_data_get_string(s, "ignored_users")).split(',', Qt::SkipEmptyParts))
+	c.style.read(j);
+	c.channel = j["channel"].toString().trimmed().toLower().remove('#');
+	c.bttv = j["bttv"].toBool();
+	c.ffz = j["ffz"].toBool();
+	c.stv = j["seventv"].toBool();
+	c.hideCommands = j["hide_commands"].toBool();
+	c.alerts = j["show_alerts"].toBool();
+	c.replies = j["show_replies"].toBool();
+	c.width = j["width"].toInt();
+	c.height = j["height"].toInt();
+	c.maxMsgs = j["max_messages"].toInt();
+	c.fadeSec = j["fade_seconds"].toInt();
+	c.test = j["test_mode"].toBool();
+	c.testMs = int(j["test_interval"].toDouble() * 1000);
+	for (const QString &u : j["ignored_users"].toString().split(',', Qt::SkipEmptyParts))
 		c.ignored << u.trimmed();
+	c.rules = parseRules(j["rules"].toString());
 
 	cs->cx = c.width;
 	cs->cy = c.height;
@@ -87,47 +63,60 @@ static void update(void *data, obs_data_t *s)
 
 static void defaults(obs_data_t *s)
 {
-	obs_data_t *font = obs_data_create();
-	obs_data_set_string(font, "face", "Arial");
-	obs_data_set_int(font, "size", 24);
-	obs_data_set_default_obj(s, "font", font);
-	obs_data_release(font);
+	for (const StyleProp &p : STYLE_PROPS) {
+		if (p.def.isNull())
+			continue;
+		std::visit(
+			[&](auto m) {
+				using T = std::decay_t<decltype(std::declval<ChatStyle>().*m)>;
+				if constexpr (std::is_same_v<T, QColor>)
+					obs_data_set_default_int(s, p.key,
+								 (long long)obsColor(jsonColor(p.def)).toDouble());
+				else if constexpr (std::is_same_v<T, QFont>) {
+					obs_data_t *f =
+						obs_data_create_from_json(QJsonDocument(p.def.toObject()).toJson());
+					obs_data_set_default_obj(s, p.key, f);
+					obs_data_release(f);
+				} else if constexpr (std::is_same_v<T, QString>)
+					obs_data_set_default_string(s, p.key, p.def.toString().toUtf8());
+				else if constexpr (std::is_same_v<T, bool>)
+					obs_data_set_default_bool(s, p.key, p.def.toBool());
+				else if constexpr (std::is_same_v<T, double>)
+					obs_data_set_default_double(s, p.key, p.def.toDouble());
+				else
+					obs_data_set_default_int(s, p.key, p.def.toInt());
+			},
+			p.member);
+	}
 	obs_data_set_default_int(s, "width", 400);
 	obs_data_set_default_int(s, "height", 600);
-	obs_data_set_default_int(s, "text_color", 0xFFFFFFFF);
-	obs_data_set_default_int(s, "outline_color", 0xFF000000);
-	obs_data_set_default_int(s, "shadow_color", 0x80000000);
-	obs_data_set_default_int(s, "highlight_color", 0x70FF4691);
-	obs_data_set_default_int(s, "msg_padding", 2);
-	obs_data_set_default_int(s, "msg_spacing", 4);
-	obs_data_set_default_int(s, "outline_size", 2);
 	obs_data_set_default_int(s, "max_messages", 50);
-	obs_data_set_default_int(s, "animation", 1);
-	obs_data_set_default_int(s, "preset", -1);
-	obs_data_set_default_double(s, "emote_scale", 1.5);
-	obs_data_set_default_double(s, "badge_scale", 1.0);
-	obs_data_set_default_int(s, "anim_ms", 300);
 	obs_data_set_default_double(s, "test_interval", 1.5);
 	obs_data_set_default_string(s, "ignored_users", "Nightbot, StreamElements, Streamlabs, Moobot");
-	for (const char *k : {"user_colors", "outline", "show_badges", "bttv", "ffz", "seventv", "hide_commands",
-			      "show_alerts", "show_replies"})
+	obs_data_set_default_string(s, "rules", "[]");
+	for (const char *k : {"bttv", "ffz", "seventv", "hide_commands", "show_alerts", "show_replies"})
 		obs_data_set_default_bool(s, k, true);
 }
 
+// Built-in presets are tweaks on top of the current look; saved themes (files) replace it whole
 static bool presetPicked(obs_properties_t *, obs_property_t *, obs_data_t *s)
 {
-	long long p = obs_data_get_int(s, "preset");
-	if (p < 0 || p >= (long long)(sizeof(PRESETS) / sizeof(*PRESETS)))
+	QString p = obs_data_get_string(s, "preset");
+	if (p.isEmpty())
 		return false;
-	obs_data_t *d = obs_data_create_from_json(PRESETS[p][1]);
-	obs_data_apply(s, d);
-	obs_data_release(d);
-	obs_data_set_int(s, "preset", -1); // presets are one-shot, the user can keep tweaking
+	bool builtin = false;
+	for (auto &preset : PRESETS)
+		if (p == preset[0] && (builtin = true))
+			applyTheme(s, preset[1], false);
+	if (QFile f(p); !builtin && f.open(QIODevice::ReadOnly))
+		applyTheme(s, f.readAll(), true);
+	obs_data_set_string(s, "preset", ""); // one-shot, the user can keep tweaking
 	return true;
 }
 
-static obs_properties_t *properties(void *)
+static obs_properties_t *properties(void *data)
 {
+	auto *cs = static_cast<ChatSource *>(data);
 	auto addGroup = [](obs_properties_t *parent, const char *name) {
 		obs_properties_t *g = obs_properties_create();
 		obs_properties_add_group(parent, name, T(name), OBS_GROUP_NORMAL, g);
@@ -147,11 +136,46 @@ static obs_properties_t *properties(void *)
 	obs_properties_add_bool(p, "test_mode", T("TestMode"));
 	obs_properties_add_float_slider(p, "test_interval", T("TestInterval"), 0.1, 10.0, 0.1);
 	obs_property_t *preset =
-		obs_properties_add_list(p, "preset", T("Theme"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-	obs_property_list_add_int(preset, T("Theme.Pick"), -1);
-	for (int i = 0; i < (int)(sizeof(PRESETS) / sizeof(*PRESETS)); i++)
-		obs_property_list_add_int(preset, T(PRESETS[i][0]), i);
+		obs_properties_add_list(p, "preset", T("Theme"), OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+	obs_property_list_add_string(preset, T("Theme.Pick"), "");
+	for (auto &pr : PRESETS)
+		obs_property_list_add_string(preset, T(pr[0]), pr[0]);
+	QDir dir(themesDir());
+	for (const QFileInfo &f : dir.entryInfoList({"*.json"}, QDir::Files, QDir::Name))
+		obs_property_list_add_string(preset, f.completeBaseName().toUtf8(), f.absoluteFilePath().toUtf8());
 	obs_property_set_modified_callback(preset, presetPicked);
+
+	obs_properties_t *themes = addGroup(p, "Themes");
+	obs_properties_add_button2(
+		themes, "edit_rules", T("EditRules"),
+		[](obs_properties_t *, obs_property_t *, void *d) {
+			auto *cs = static_cast<ChatSource *>(d);
+			openStyleEditor(cs->src, [cs] {
+				std::lock_guard<std::mutex> lock(cs->mtx);
+				return cs->frame;
+			});
+			return true; // refresh: the editor changes settings shown here
+		},
+		cs);
+	obs_properties_add_button2(
+		themes, "save_theme", T("SaveTheme"),
+		[](obs_properties_t *, obs_property_t *, void *d) {
+			obs_data_t *s = obs_source_get_settings(static_cast<ChatSource *>(d)->src);
+			bool saved = saveTheme(s);
+			obs_data_release(s);
+			return saved;
+		},
+		cs);
+	obs_properties_add_button2(
+		themes, "import_theme", T("ImportTheme"),
+		[](obs_properties_t *, obs_property_t *, void *) { return importTheme(); }, nullptr);
+	obs_properties_add_button2(
+		themes, "open_themes", T("OpenThemes"),
+		[](obs_properties_t *, obs_property_t *, void *) {
+			openThemesFolder();
+			return false;
+		},
+		nullptr);
 
 	obs_properties_t *look = addGroup(p, "Appearance");
 	obs_properties_add_int(look, "width", T("Width"), 50, 8192, 1);
@@ -193,9 +217,10 @@ static obs_properties_t *properties(void *)
 	return p;
 }
 
-static void *create(obs_data_t *settings, obs_source_t *)
+static void *create(obs_data_t *settings, obs_source_t *source)
 {
 	auto *cs = new ChatSource;
+	cs->src = source;
 	cs->worker = new ChatWorker([cs](const QImage &img) {
 		std::lock_guard<std::mutex> lock(cs->mtx);
 		cs->frame = img;
