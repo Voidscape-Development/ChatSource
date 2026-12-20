@@ -34,6 +34,9 @@ target_compile_options(
   PRIVATE $<$<C_COMPILER_ID:Clang,AppleClang>:-Wno-quoted-include-in-framework-header -Wno-comma>
 )
 
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/chat-source.cpp src/chat-worker.cpp src/style-editor.cpp)
+target_sources(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE src/plugin-main.c src/chat-source.cpp src/chat-worker.cpp src/style-editor.cpp
+)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

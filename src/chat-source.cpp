@@ -192,13 +192,16 @@ static obs_properties_t *properties(void *data)
 			return saved;
 		},
 		cs);
-	obs_properties_add_button(themes, "import_theme", T("ImportTheme"),
-				  [](obs_properties_t *, obs_property_t *, void *) { return importTheme(); });
-	obs_properties_add_button(themes, "open_themes", T("OpenThemes"),
-				  [](obs_properties_t *, obs_property_t *, void *) {
-					  openThemesFolder();
-					  return false;
-				  });
+	obs_properties_add_button2(
+		themes, "import_theme", T("ImportTheme"),
+		[](obs_properties_t *, obs_property_t *, void *) { return importTheme(); }, nullptr);
+	obs_properties_add_button2(
+		themes, "open_themes", T("OpenThemes"),
+		[](obs_properties_t *, obs_property_t *, void *) {
+			openThemesFolder();
+			return false;
+		},
+		nullptr);
 
 	obs_properties_t *look = addGroup(p, "Appearance");
 	obs_properties_add_int(look, "width", T("Width"), 50, 8192, 1);
