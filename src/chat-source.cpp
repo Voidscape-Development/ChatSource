@@ -179,7 +179,11 @@ static obs_properties_t *properties(void *data)
 	obs_properties_add_button2(
 		themes, "edit_rules", T("EditRules"),
 		[](obs_properties_t *, obs_property_t *, void *d) {
-			openStyleEditor(static_cast<ChatSource *>(d)->src);
+			auto *cs = static_cast<ChatSource *>(d);
+			openStyleEditor(cs->src, [cs] {
+				std::lock_guard<std::mutex> lock(cs->mtx);
+				return cs->frame;
+			});
 			return false;
 		},
 		cs);

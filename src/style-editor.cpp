@@ -21,9 +21,11 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSpinBox>
+#include <QTimer>
 #include <QToolButton>
 #include <QUrl>
 
@@ -111,24 +113,55 @@ void openThemesFolder()
 
 /* ------------------------------------------------------- rule editor ---- */
 
-static void setRules(obs_source_t *src, const QJsonArray &rules)
+static void setRules(obs_source_t *src, const QJsonArray &rules, bool test)
 {
 	obs_data_t *d = obs_data_create();
 	obs_data_set_string(d, "rules", QJsonDocument(rules).toJson(QJsonDocument::Compact).constData());
+	obs_data_set_bool(d, "test_mode", test);
 	obs_source_update(src, d);
 	obs_data_release(d);
 }
 
-void openStyleEditor(obs_source_t *src)
+void openStyleEditor(obs_source_t *src, std::function<QImage()> grab)
 {
 	obs_data_t *s = obs_source_get_settings(src);
 	const QJsonArray original = QJsonDocument::fromJson(obs_data_get_string(s, "rules")).array();
+	const bool originalTest = obs_data_get_bool(s, "test_mode");
 	obs_data_release(s);
 	QJsonArray rules = original;
 
 	QDialog dlg(QApplication::activeWindow());
 	dlg.setWindowTitle(T("StyleRules"));
-	dlg.resize(640, 420);
+	dlg.resize(1000, 520);
+	auto *test = new QCheckBox(T("Preview.Test"));
+	test->setChecked(originalTest);
+	auto push = [&] {
+		setRules(src, rules, test->isChecked());
+	};
+	QObject::connect(test, &QCheckBox::toggled, push);
+
+	// Preview: the source's own latest frame, scaled to fit, refreshed at ~30 fps
+	auto *preview = new QLabel;
+	preview->setMinimumSize(240, 300);
+	preview->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+	qint64 shownKey = 0;
+	QSize shownSize;
+	auto *timer = new QTimer(&dlg);
+	QObject::connect(timer, &QTimer::timeout, [&] {
+		QImage f = grab();
+		if (f.isNull() || (f.cacheKey() == shownKey && preview->size() == shownSize))
+			return;
+		shownKey = f.cacheKey();
+		shownSize = preview->size();
+		QPixmap pm(shownSize);
+		pm.fill(QColor(24, 24, 28));
+		QPainter p(&pm);
+		QSize sz = f.size().scaled(pm.size(), Qt::KeepAspectRatio);
+		p.drawImage(QRect(QPoint(pm.width() - sz.width(), pm.height() - sz.height()) / 2, sz), f);
+		p.end();
+		preview->setPixmap(pm);
+	});
+	timer->start(33);
 	auto *list = new QListWidget;
 	auto *panel = new QWidget;
 	auto *form = new QFormLayout(panel);
@@ -222,7 +255,7 @@ void openStyleEditor(obs_source_t *src)
 			r[COLORS[i][0]] = colors[i].on->isChecked() ? colors[i].c.name(QColor::HexArgb) : "";
 		rules[row] = r;
 		list->item(row)->setText(title(r));
-		setRules(src, rules); // live preview in OBS while editing
+		push(); // live preview in OBS while editing
 	};
 
 	QObject::connect(list, &QListWidget::currentRowChanged, load);
@@ -261,7 +294,7 @@ void openStyleEditor(obs_source_t *src)
 			r["label"] = T(name);
 			rules.append(r);
 			refresh(rules.size() - 1);
-			setRules(src, rules);
+			push();
 		});
 	add->setMenu(menu);
 	auto button = [](const QString &text, auto fn) {
@@ -277,7 +310,7 @@ void openStyleEditor(obs_source_t *src)
 		rules[a] = rules[b];
 		rules[b] = tmp;
 		refresh(b);
-		setRules(src, rules);
+		push();
 	};
 	auto *tools = new QHBoxLayout;
 	tools->addWidget(add);
@@ -285,7 +318,7 @@ void openStyleEditor(obs_source_t *src)
 		if (int row = list->currentRow(); row >= 0) {
 			rules.removeAt(row);
 			refresh(row);
-			setRules(src, rules);
+			push();
 		}
 	}));
 	tools->addWidget(button(T("Rule.Up"), [&] { move(-1); }));
@@ -297,6 +330,10 @@ void openStyleEditor(obs_source_t *src)
 	auto *body = new QHBoxLayout;
 	body->addLayout(leftCol, 2);
 	body->addWidget(panel, 3);
+	auto *previewCol = new QVBoxLayout;
+	previewCol->addWidget(preview, 1);
+	previewCol->addWidget(test);
+	body->addLayout(previewCol, 3);
 	auto *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
 	QObject::connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
 	QObject::connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -310,5 +347,6 @@ void openStyleEditor(obs_source_t *src)
 	refresh(0);
 	load();
 	if (dlg.exec() != QDialog::Accepted)
-		setRules(src, original);
+		rules = original;
+	setRules(src, rules, originalTest); // test messages are only for previewing
 }

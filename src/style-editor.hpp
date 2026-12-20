@@ -1,11 +1,13 @@
 #pragma once
 
+#include <QImage>
 #include <QString>
+#include <functional>
 
 struct obs_source;
 struct obs_data;
 
-void openStyleEditor(obs_source *src);
+void openStyleEditor(obs_source *src, std::function<QImage()> grab); // grab: latest rendered frame
 QString themesDir();
 bool saveTheme(obs_data *settings);
 bool importTheme();
